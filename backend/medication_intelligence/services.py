@@ -1,9 +1,17 @@
-from dataclasses import dataclass
-from datetime import timedelta
+from __future__ import annotations
+
+from datetime import date, timedelta
+from typing import Literal
 
 from django.db import transaction
 from django.utils import timezone
+from pydantic import BaseModel, Field
 
+from ai_services.gemini_client import (
+    GeminiServiceError,
+    build_patient_context,
+    generate_structured,
+)
 from ai_services.gemini_config import GEMINI_MODULES
 from documents.models import MedicalDocument
 from health_profiles.models import Allergy
@@ -17,55 +25,61 @@ from .models import (
 )
 
 
-PROMPT_VERSION = "prescription-analysis-v1"
+PROMPT_VERSION = "prescription-analysis-v2-gemini"
+
+SYSTEM_INSTRUCTION = (
+    "You are MedClaro's clinical prescription extraction and educational safety engine. "
+    "Extract ONLY medications actually written in the attached prescription document. "
+    "Never invent prescriptions, change a doctor's prescribed dose, or give a diagnosis. "
+    "Frame warnings and interactions as educational review prompts for a qualified clinician or pharmacist."
+)
+
+PENICILLIN_CLASS_TERMS = ("amoxicillin", "ampicillin", "penicillin", "co-amoxiclav", "augmentin")
 
 
-@dataclass(frozen=True)
-class MedicationFixture:
+class ExtractedScheduleSchema(BaseModel):
+    dosage: str = ""
+    frequency: str = ""
+    timing: list[str] = Field(default_factory=list)
+    instructions: str = ""
+
+
+class ExtractedMedicationSchema(BaseModel):
     brand_name: str
-    active_ingredient: str
-    strength: str
-    dosage: str
-    frequency: str
-    timing: list[str]
-    purpose: str
-    usage_guidance: str
-    side_effects: list[str]
-    food_warnings: list[str]
-    alcohol_warning: str
-    driving_warning: str
+    active_ingredient: str = ""
+    strength: str = ""
+    route: Literal["oral", "topical", "injection", "inhalation", "other"] = "oral"
+    purpose: str = ""
+    usage_guidance: str = ""
+    side_effects: list[str] = Field(default_factory=list)
+    food_warnings: list[str] = Field(default_factory=list)
+    alcohol_warning: str = ""
+    driving_warning: str = ""
+    pregnancy_breastfeeding_note: str = ""
+    schedule: ExtractedScheduleSchema
 
 
-MOCK_MEDICATIONS = [
-    MedicationFixture(
-        brand_name="Amoxil",
-        active_ingredient="Amoxicillin",
-        strength="500 mg",
-        dosage="1 capsule",
-        frequency="Twice daily for 5 days",
-        timing=["morning", "night"],
-        purpose="Antibiotic commonly prescribed for bacterial infections.",
-        usage_guidance="Take at evenly spaced times and complete the course unless your doctor changes it.",
-        side_effects=["Nausea", "Loose stools", "Rash"],
-        food_warnings=["Can be taken with food if stomach upset occurs."],
-        alcohol_warning="Avoid alcohol if it worsens stomach upset or dizziness.",
-        driving_warning="Avoid driving if you feel dizzy or unwell.",
-    ),
-    MedicationFixture(
-        brand_name="Crocin",
-        active_ingredient="Paracetamol",
-        strength="650 mg",
-        dosage="1 tablet",
-        frequency="As needed for fever or pain, max 3 doses daily",
-        timing=["as_needed"],
-        purpose="Helps reduce fever and mild to moderate pain.",
-        usage_guidance="Do not exceed the prescribed daily dose or combine with other paracetamol products.",
-        side_effects=["Nausea", "Rare allergic rash"],
-        food_warnings=["Avoid taking multiple cold/flu products with paracetamol."],
-        alcohol_warning="Avoid alcohol because it can increase liver risk with paracetamol.",
-        driving_warning="Usually non-drowsy, but avoid driving if you feel unwell.",
-    ),
-]
+class ExtractedInteractionSchema(BaseModel):
+    severity: Literal["info", "low", "moderate", "high", "critical"] = "info"
+    title: str
+    message: str
+    action_prompt: str = "Review all medicines and supplements with your doctor or pharmacist."
+
+
+class PrescriptionExtractionSchema(BaseModel):
+    prescribed_by: str = ""
+    prescription_date: str | None = Field(
+        default=None,
+        description="ISO date YYYY-MM-DD printed on the prescription, or null if not visible.",
+    )
+    summary: str = ""
+    safety_review_notes: list[str] = Field(default_factory=list)
+    medications: list[ExtractedMedicationSchema] = Field(default_factory=list)
+    interactions: list[ExtractedInteractionSchema] = Field(default_factory=list)
+
+
+VALID_ROUTES = {choice.value for choice in Medication.Route}
+VALID_SEVERITIES = {choice.value for choice in MedicationWarning.Severity}
 
 
 def run_prescription_analysis(document: MedicalDocument, owner) -> PrescriptionAnalysis:
@@ -77,59 +91,105 @@ def run_prescription_analysis(document: MedicalDocument, owner) -> PrescriptionA
         prompt_version=PROMPT_VERSION,
         source_document_reference=document.original_filename,
     )
-    return complete_mock_prescription_analysis(analysis)
+
+    patient_context = build_patient_context(owner)
+    prompt = _build_prompt(document, patient_context)
+
+    try:
+        extracted, model_name = generate_structured(
+            module_name="prescription",
+            document=document,
+            prompt=prompt,
+            schema=PrescriptionExtractionSchema,
+            system_instruction=SYSTEM_INSTRUCTION,
+        )
+    except GeminiServiceError as exc:
+        _mark_analysis_failed(analysis, str(exc))
+        raise
+
+    return _persist_prescription_analysis(analysis, extracted, model_name)
 
 
 @transaction.atomic
-def complete_mock_prescription_analysis(analysis: PrescriptionAnalysis) -> PrescriptionAnalysis:
+def _persist_prescription_analysis(
+    analysis: PrescriptionAnalysis,
+    extracted: PrescriptionExtractionSchema,
+    model_name: str,
+) -> PrescriptionAnalysis:
+    if not extracted.medications:
+        message = (
+            "No medications could be extracted from this prescription. "
+            "Check that the file is a clear, readable prescription."
+        )
+        _mark_analysis_failed(analysis, message)
+        raise GeminiServiceError(message)
+
     today = timezone.now().date()
-    prescription_date = analysis.document.source_date or today
+    parsed_date = _parse_iso_date(extracted.prescription_date)
+    # Prefer an explicit source_date uploaded with the vault document; otherwise use date read from PDF.
+    prescription_date = analysis.document.source_date or parsed_date or today
     expiry_date = prescription_date + timedelta(days=30)
-    analysis.prescribed_by = "Mock extracted clinician"
+
+    analysis.model_name = model_name
+    analysis.prescribed_by = (extracted.prescribed_by or "Clinician on prescription").strip()[:160]
     analysis.prescription_date = prescription_date
     analysis.expiry_date = expiry_date
     analysis.is_expired = expiry_date < today
     analysis.summary = (
-        "Mock prescription analysis extracted medicines, schedules, common precautions, "
-        "and safety discussion prompts."
+        extracted.summary.strip()
+        or f"Extracted {len(extracted.medications)} medication(s) from {analysis.source_document_reference}."
     )
     analysis.analysis_payload = {
-        "schema_version": "2026-07-11",
-        "model": analysis.model_name,
+        "schema_version": "2026-12-23",
+        "source": "gemini_live",
+        "model": model_name,
         "prompt_version": PROMPT_VERSION,
         "source_document_id": analysis.document_id,
         "source_document_filename": analysis.source_document_reference,
+        "extracted_medication_count": len(extracted.medications),
+        "parsed_prescription_date": parsed_date.isoformat() if parsed_date else None,
         "interaction_severity_categories": ["info", "low", "moderate", "high", "critical"],
     }
+    analysis.failure_reason = ""
     analysis.completed_at = timezone.now()
     analysis.status = PrescriptionAnalysis.ProcessingStatus.COMPLETED
     analysis.save()
 
     analysis.medications.all().delete()
-    for index, item in enumerate(MOCK_MEDICATIONS, start=1):
+    analysis.medication_warnings.all().delete()
+
+    for index, item in enumerate(extracted.medications, start=1):
+        brand_name = item.brand_name.strip()[:160]
+        active_ingredient = (item.active_ingredient.strip() or brand_name)[:160]
+        route = item.route.lower().strip()
+        if route not in VALID_ROUTES:
+            route = Medication.Route.ORAL
+
         medication = Medication.objects.create(
             owner=analysis.owner,
             analysis=analysis,
-            brand_name=item.brand_name,
-            active_ingredient=item.active_ingredient,
-            strength=item.strength,
-            purpose=item.purpose,
-            usage_guidance=item.usage_guidance,
-            side_effects=item.side_effects,
-            food_warnings=item.food_warnings,
-            alcohol_warning=item.alcohol_warning,
-            driving_warning=item.driving_warning,
+            brand_name=brand_name,
+            active_ingredient=active_ingredient,
+            strength=item.strength.strip()[:80],
+            route=route,
+            purpose=item.purpose.strip()[:240],
+            usage_guidance=item.usage_guidance.strip(),
+            side_effects=_clean_str_list(item.side_effects),
+            food_warnings=_clean_str_list(item.food_warnings),
+            alcohol_warning=item.alcohol_warning.strip()[:240],
+            driving_warning=item.driving_warning.strip()[:240],
             pregnancy_breastfeeding_note=(
-                "Ask a clinician before use during pregnancy or breastfeeding."
+                item.pregnancy_breastfeeding_note.strip()
+                or "Ask a clinician before use during pregnancy or breastfeeding."
             ),
-            duplicate_key=_normalize_duplicate_key(item.active_ingredient),
+            duplicate_key=_normalize_duplicate_key(active_ingredient),
             sort_order=index,
         )
         MedicationSchedule.objects.create(
             medication=medication,
-            dosage=item.dosage,
-            frequency=item.frequency,
-            timing=item.timing,
+            dosage=(item.schedule.dosage.strip() or "As prescribed")[:120],
+            frequency=(item.schedule.frequency.strip() or "As directed by doctor")[:160],
+            timing=_clean_str_list(item.schedule.timing),
             start_date=prescription_date,
             end_date=expiry_date,
             reminder_status=MedicationSchedule.ReminderStatus.PLANNED,
@@ -139,20 +199,24 @@ def complete_mock_prescription_analysis(analysis: PrescriptionAnalysis) -> Presc
                 "timezone": "user_profile_or_device",
                 "planning_note": "Notification delivery is planned for a later phase.",
             },
-            instructions=item.usage_guidance,
+            instructions=(item.schedule.instructions.strip() or item.usage_guidance.strip()),
         )
         _create_common_warnings(analysis, medication, item)
 
     _create_duplicate_warnings(analysis)
-    _create_interaction_warnings(analysis)
+    _create_interaction_warnings(analysis, extracted.interactions)
     _create_allergy_warnings(analysis)
+
     if analysis.is_expired:
         MedicationWarning.objects.create(
             analysis=analysis,
             warning_type=MedicationWarning.WarningType.EXPIRED,
             severity=MedicationWarning.Severity.MODERATE,
             title="Prescription may be expired",
-            message="This prescription appears older than the default 30-day review window.",
+            message=(
+                f"This prescription is dated {prescription_date.isoformat()}, "
+                "which is older than the default 30-day review window."
+            ),
             action_prompt="Confirm with your doctor before using medicines from an old prescription.",
         )
 
@@ -163,7 +227,10 @@ def complete_mock_prescription_analysis(analysis: PrescriptionAnalysis) -> Presc
         ]
     ).exists()
     analysis.safety_review_required = high_risk
-    analysis.safety_review_notes = _safety_notes(analysis)
+    analysis.safety_review_notes = _safety_notes(
+        analysis,
+        _clean_str_list(extracted.safety_review_notes),
+    )
     analysis.warnings = [
         {
             "type": warning.warning_type,
@@ -173,50 +240,94 @@ def complete_mock_prescription_analysis(analysis: PrescriptionAnalysis) -> Presc
         }
         for warning in analysis.medication_warnings.all()
     ]
-    analysis.save(update_fields=["safety_review_required", "safety_review_notes", "warnings", "updated_at"])
+    analysis.save(
+        update_fields=["safety_review_required", "safety_review_notes", "warnings", "updated_at"]
+    )
 
     analysis.document.status = MedicalDocument.ProcessingStatus.ANALYZED
+    analysis.document.failure_reason = ""
     analysis.document.analysis_handoff = {
         **analysis.document.analysis_handoff,
         "ready_for": "prescription_analysis",
         "status": "analyzed",
+        "source": "gemini_live",
         "latest_prescription_analysis_id": analysis.id,
     }
-    analysis.document.save(update_fields=["status", "analysis_handoff", "updated_at"])
+    analysis.document.save(
+        update_fields=["status", "failure_reason", "analysis_handoff", "updated_at"]
+    )
     _upsert_timeline_event(analysis)
     return analysis
+
+
+def _mark_analysis_failed(analysis: PrescriptionAnalysis, reason: str) -> None:
+    analysis.status = PrescriptionAnalysis.ProcessingStatus.FAILED
+    analysis.failure_reason = reason
+    analysis.save(update_fields=["status", "failure_reason", "updated_at"])
+
+    analysis.document.status = MedicalDocument.ProcessingStatus.FAILED
+    analysis.document.failure_reason = reason
+    analysis.document.analysis_handoff = {
+        **analysis.document.analysis_handoff,
+        "ready_for": "prescription_analysis",
+        "status": "failed",
+        "latest_prescription_analysis_id": analysis.id,
+    }
+    analysis.document.save(
+        update_fields=["status", "failure_reason", "analysis_handoff", "updated_at"]
+    )
+
+
+def _build_prompt(document: MedicalDocument, patient_context: str) -> str:
+    source_date = document.source_date.isoformat() if document.source_date else "Unknown"
+    return (
+        f"Analyze the attached medical prescription document.\n"
+        f"Document title: {document.title}\n"
+        f"Filename: {document.original_filename}\n"
+        f"Recorded source date: {source_date}\n\n"
+        f"Patient profile context (use for safety notes and personalization):\n"
+        f"{patient_context}\n\n"
+        "Instructions:\n"
+        "1. Extract the prescribing doctor's name (`prescribed_by`) and the prescription date in YYYY-MM-DD (`prescription_date`, or null if unclear).\n"
+        "2. Extract EVERY medication written in the prescription with `brand_name`, generic `active_ingredient`, `strength`, `route`, `purpose`, `usage_guidance`, `side_effects`, `food_warnings`, `alcohol_warning`, `driving_warning`, `pregnancy_breastfeeding_note`, and `schedule` (`dosage`, `frequency`, `timing`, `instructions`).\n"
+        "3. In `interactions`, include any potential drug-drug interactions between the prescribed medications, or note clearly (with severity 'info') if no major interactions are expected.\n"
+        "4. Include concise, non-diagnostic `summary` and `safety_review_notes`.\n"
+        "5. Keep `purpose`, `alcohol_warning`, and `driving_warning` under 220 characters each."
+    )
 
 
 def _create_common_warnings(
     analysis: PrescriptionAnalysis,
     medication: Medication,
-    item: MedicationFixture,
+    item: ExtractedMedicationSchema,
 ) -> None:
-    if item.alcohol_warning:
+    if item.alcohol_warning.strip():
         MedicationWarning.objects.create(
             analysis=analysis,
             medication=medication,
             warning_type=MedicationWarning.WarningType.ALCOHOL,
             severity=MedicationWarning.Severity.LOW,
-            title=f"Alcohol caution for {medication.brand_name}",
-            message=item.alcohol_warning,
+            title=f"Alcohol caution for {medication.brand_name}"[:180],
+            message=item.alcohol_warning.strip(),
             action_prompt="Ask a pharmacist or doctor if alcohol is safe with this medicine.",
         )
-    if item.driving_warning:
+    if item.driving_warning.strip():
         MedicationWarning.objects.create(
             analysis=analysis,
             medication=medication,
             warning_type=MedicationWarning.WarningType.DRIVING,
             severity=MedicationWarning.Severity.INFO,
-            title=f"Driving caution for {medication.brand_name}",
-            message=item.driving_warning,
+            title=f"Driving caution for {medication.brand_name}"[:180],
+            message=item.driving_warning.strip(),
             action_prompt="Avoid driving if symptoms or side effects affect alertness.",
         )
 
 
 def _create_duplicate_warnings(analysis: PrescriptionAnalysis) -> None:
-    seen = {}
+    seen: dict[str, Medication] = {}
     for medication in analysis.medications.all():
+        if not medication.duplicate_key:
+            continue
         if medication.duplicate_key in seen:
             MedicationWarning.objects.create(
                 analysis=analysis,
@@ -230,25 +341,30 @@ def _create_duplicate_warnings(analysis: PrescriptionAnalysis) -> None:
                 ),
                 action_prompt="Confirm duplicate therapy with a clinician before taking both.",
             )
-        seen[medication.duplicate_key] = medication
+        else:
+            seen[medication.duplicate_key] = medication
 
 
-def _create_interaction_warnings(analysis: PrescriptionAnalysis) -> None:
-    ingredients = {
-        medication.active_ingredient.lower(): medication
-        for medication in analysis.medications.all()
-    }
-    if "paracetamol" in ingredients and "amoxicillin" in ingredients:
+def _create_interaction_warnings(
+    analysis: PrescriptionAnalysis,
+    interactions: list[ExtractedInteractionSchema],
+) -> None:
+    for interaction in interactions:
+        severity = interaction.severity.lower().strip()
+        if severity not in VALID_SEVERITIES:
+            severity = MedicationWarning.Severity.INFO
+        if not interaction.title.strip() or not interaction.message.strip():
+            continue
         MedicationWarning.objects.create(
             analysis=analysis,
             warning_type=MedicationWarning.WarningType.INTERACTION,
-            severity=MedicationWarning.Severity.INFO,
-            title="No major mock interaction detected",
-            message=(
-                "The mocked checker did not flag a major interaction between amoxicillin "
-                "and paracetamol, but real checks must use clinician-reviewed data."
+            severity=severity,
+            title=interaction.title.strip()[:180],
+            message=interaction.message.strip(),
+            action_prompt=(
+                interaction.action_prompt.strip()[:240]
+                or "Review all medicines and supplements with your doctor or pharmacist."
             ),
-            action_prompt="Review all medicines and supplements with your doctor or pharmacist.",
         )
 
 
@@ -258,32 +374,54 @@ def _create_allergy_warnings(analysis: PrescriptionAnalysis) -> None:
         return
 
     allergy_names = [
-        allergy.name.lower()
+        allergy.name.strip().lower()
         for allergy in Allergy.objects.filter(profile=profile)
+        if allergy.name.strip()
     ]
+    if not allergy_names:
+        return
+
     for medication in analysis.medications.all():
-        ingredient = medication.active_ingredient.lower()
-        if any(allergy in ingredient or ingredient in allergy for allergy in allergy_names):
+        haystack = f"{medication.active_ingredient} {medication.brand_name}".lower()
+        matched = None
+        for allergy in allergy_names:
+            if allergy in haystack or (
+                medication.active_ingredient
+                and medication.active_ingredient.lower() in allergy
+            ):
+                matched = allergy
+                break
+            if allergy in PENICILLIN_CLASS_TERMS and any(
+                term in haystack for term in PENICILLIN_CLASS_TERMS
+            ):
+                matched = allergy
+                break
+
+        if matched:
             MedicationWarning.objects.create(
                 analysis=analysis,
                 medication=medication,
                 warning_type=MedicationWarning.WarningType.ALLERGY,
                 severity=MedicationWarning.Severity.CRITICAL,
-                title=f"Possible allergy match for {medication.brand_name}",
+                title=f"Possible allergy match for {medication.brand_name}"[:180],
                 message=(
-                    f"Your profile includes an allergy that may match {medication.active_ingredient}."
+                    f"Your profile includes an allergy ('{matched}') that may match "
+                    f"{medication.brand_name} ({medication.active_ingredient})."
                 ),
                 action_prompt="Do not start this medicine until a clinician confirms it is safe.",
             )
 
 
-def _safety_notes(analysis: PrescriptionAnalysis) -> list[str]:
+def _safety_notes(analysis: PrescriptionAnalysis, extra_notes: list[str]) -> list[str]:
     notes = [
         "Medication guidance is educational and does not replace a clinician or pharmacist.",
         "Warnings are framed as review prompts, not final safety decisions.",
     ]
     if analysis.safety_review_required:
         notes.append("High-risk medication warning triggered safety review metadata.")
+    for note in extra_notes:
+        if note not in notes:
+            notes.append(note)
     return notes
 
 
@@ -316,5 +454,18 @@ def _upsert_timeline_event(analysis: PrescriptionAnalysis) -> None:
     )
 
 
+def _parse_iso_date(raw_date: str | None) -> date | None:
+    if not raw_date:
+        return None
+    try:
+        return date.fromisoformat(raw_date.strip()[:10])
+    except ValueError:
+        return None
+
+
 def _normalize_duplicate_key(value: str) -> str:
     return "".join(character for character in value.lower() if character.isalnum())
+
+
+def _clean_str_list(items: list[str]) -> list[str]:
+    return [item.strip() for item in items if isinstance(item, str) and item.strip()]

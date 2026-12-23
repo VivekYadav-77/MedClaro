@@ -1,13 +1,90 @@
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
+from ai_services.gemini_client import GeminiServiceError
 from documents.models import MedicalDocument
 
 from .models import BiomarkerResult, ReportAnalysis
+from .services import (
+    BiomarkerExplanationsSchema,
+    ExtractedBiomarkerSchema,
+    ReportExtractionSchema,
+)
 
 
 User = get_user_model()
+
+
+def _sample_extraction() -> ReportExtractionSchema:
+    return ReportExtractionSchema(
+        key_findings=[
+            "LDL cholesterol is above the usual target range.",
+            "HbA1c is in the prediabetic range.",
+        ],
+        food_guidance=["Increase soluble fiber from oats, beans, and vegetables."],
+        lifestyle_guidance=["Aim for 30 minutes of brisk walking most days."],
+        doctor_prompts=["Should I repeat LDL and HbA1c in 3 months?"],
+        safety_review_notes=["Flagged elevated lipid and glycemic markers for follow-up."],
+        biomarkers=[
+            ExtractedBiomarkerSchema(
+                name="Hemoglobin",
+                code="HGB",
+                value="13.8",
+                unit="g/dL",
+                normal_range="13.0-17.0",
+                status="normal",
+                severity=0,
+                summary="Within normal adult male range.",
+                explanations=BiomarkerExplanationsSchema(
+                    explain_to_grandma="Your blood oxygen carrier looks steady.",
+                    simple="Hemoglobin is 13.8 g/dL, which is normal.",
+                    detailed="Within expected laboratory limits.",
+                    medical_student="Normal HGB excludes overt anemia.",
+                    doctor_mode="HGB 13.8 g/dL (ref 13.0-17.0), normal.",
+                ),
+                recommendations=["Maintain balanced nutrition."],
+            ),
+            ExtractedBiomarkerSchema(
+                name="LDL Cholesterol",
+                code="LDL",
+                value="154",
+                unit="mg/dL",
+                normal_range="<100",
+                status="high",
+                severity=2,
+                summary="Elevated above standard LDL target.",
+                explanations=BiomarkerExplanationsSchema(
+                    explain_to_grandma="This fatty substance is a bit higher than ideal.",
+                    simple="LDL is 154 mg/dL, above <100 mg/dL.",
+                    detailed="Elevated LDL is worth discussing with a clinician.",
+                    medical_student="Assess ASCVD risk and lifestyle/statin indications.",
+                    doctor_mode="LDL 154 mg/dL (ref <100), high, severity 2.",
+                ),
+                recommendations=["Review diet and repeat lipid panel."],
+            ),
+            ExtractedBiomarkerSchema(
+                name="HbA1c",
+                code="A1C",
+                value="6.1",
+                unit="%",
+                normal_range="<5.7",
+                status="high",
+                severity=1,
+                summary="Mildly elevated into the prediabetic range.",
+                explanations=BiomarkerExplanationsSchema(
+                    explain_to_grandma="Your 3-month sugar average is slightly high.",
+                    simple="HbA1c is 6.1%, above <5.7%.",
+                    detailed="Reflects mildly elevated average blood glucose.",
+                    medical_student="Prediabetes range (5.7-6.4%); confirm with repeat test.",
+                    doctor_mode="HbA1c 6.1% (ref <5.7), high, severity 1.",
+                ),
+                recommendations=["Discuss glucose monitoring with your doctor."],
+            ),
+        ],
+    )
 
 
 class ReportAnalysisApiTests(APITestCase):
@@ -30,7 +107,10 @@ class ReportAnalysisApiTests(APITestCase):
             analysis_handoff={"ready_for": "report_analysis", "status": "pending"},
         )
 
-    def test_create_analysis_generates_structured_biomarkers(self):
+    @patch("report_analysis.services.generate_structured")
+    def test_create_analysis_generates_structured_biomarkers(self, mock_generate):
+        mock_generate.return_value = (_sample_extraction(), "gemini-3.1-flash-lite")
+
         response = self.client.post(
             "/api/v1/report-analyses/",
             {"document_id": self.document.id},
@@ -41,6 +121,7 @@ class ReportAnalysisApiTests(APITestCase):
         self.assertEqual(response.data["status"], ReportAnalysis.ProcessingStatus.COMPLETED)
         self.assertEqual(response.data["health_status"], ReportAnalysis.HealthStatus.NEEDS_ATTENTION)
         self.assertEqual(response.data["model_name"], "gemini-3.1-flash-lite")
+        self.assertEqual(response.data["analysis_payload"]["source"], "gemini_live")
         self.assertEqual(len(response.data["biomarkers"]), 3)
         self.assertTrue(response.data["safety_review_required"])
         self.assertIn("doctor_mode", response.data["biomarkers"][0]["explanations"])
@@ -53,6 +134,24 @@ class ReportAnalysisApiTests(APITestCase):
             self.document.analysis_handoff["latest_report_analysis_id"],
             analysis.id,
         )
+
+    @patch("report_analysis.services.generate_structured")
+    def test_gemini_failure_marks_analysis_and_document_failed(self, mock_generate):
+        mock_generate.side_effect = GeminiServiceError("Gemini API timeout")
+
+        response = self.client.post(
+            "/api/v1/report-analyses/",
+            {"document_id": self.document.id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("Gemini API timeout", response.data["detail"])
+        analysis = ReportAnalysis.objects.get(owner=self.user)
+        self.assertEqual(analysis.status, ReportAnalysis.ProcessingStatus.FAILED)
+        self.assertIn("Gemini API timeout", analysis.failure_reason)
+        self.document.refresh_from_db()
+        self.assertEqual(self.document.status, MedicalDocument.ProcessingStatus.FAILED)
 
     def test_rejects_non_lab_report_document(self):
         prescription = MedicalDocument.objects.create(
@@ -102,7 +201,10 @@ class ReportAnalysisApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, [])
 
-    def test_status_endpoint_returns_analysis_summary(self):
+    @patch("report_analysis.services.generate_structured")
+    def test_status_endpoint_returns_analysis_summary(self, mock_generate):
+        mock_generate.return_value = (_sample_extraction(), "gemini-3.1-flash-lite")
+
         create_response = self.client.post(
             "/api/v1/report-analyses/",
             {"document_id": self.document.id},

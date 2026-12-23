@@ -4,6 +4,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
+from ai_services.gemini_client import GeminiServiceError
+
 from .models import Medication, PrescriptionAnalysis
 from .serializers import (
     MedicationSerializer,
@@ -36,7 +38,13 @@ class PrescriptionAnalysisViewSet(ModelViewSet):
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        analysis = serializer.save()
+        try:
+            analysis = serializer.save()
+        except GeminiServiceError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
         return Response(
             PrescriptionAnalysisSerializer(analysis, context={"request": request}).data,
             status=status.HTTP_201_CREATED,

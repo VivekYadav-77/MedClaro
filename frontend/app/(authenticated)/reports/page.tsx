@@ -25,7 +25,7 @@ import {
   SuccessLine
 } from "@/components/design-system";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
-import { apiGet, apiJson, documentsApi } from "@/lib/api";
+import { ApiError, apiGet, apiJson, documentsApi } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -191,9 +191,17 @@ export default function ReportsPage() {
       setExpandedMarker(analysis.biomarkers[0]?.id ?? null);
       setStatus("saved");
       setMessage("Report analysis completed.");
-    } catch {
+    } catch (error) {
       setStatus("error");
-      setMessage("Analysis failed. Confirm this is a lab report document and try again.");
+      const detail =
+        error instanceof ApiError &&
+        error.details &&
+        typeof error.details === "object" &&
+        "detail" in error.details &&
+        typeof (error.details as { detail?: unknown }).detail === "string"
+          ? (error.details as { detail: string }).detail
+          : null;
+      setMessage(detail || "Analysis failed. Confirm this is a lab report document and try again.");
     }
   }
 

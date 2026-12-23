@@ -1,17 +1,79 @@
 from datetime import date
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
+from ai_services.gemini_client import GeminiServiceError
 from documents.models import MedicalDocument
 from health_profiles.models import Allergy, HealthProfile
 from health_trends.models import TimelineEvent
 
 from .models import Medication, MedicationWarning, PrescriptionAnalysis
+from .services import (
+    ExtractedInteractionSchema,
+    ExtractedMedicationSchema,
+    ExtractedScheduleSchema,
+    PrescriptionExtractionSchema,
+)
 
 
 User = get_user_model()
+
+
+def _sample_prescription_extraction() -> PrescriptionExtractionSchema:
+    return PrescriptionExtractionSchema(
+        prescribed_by="Dr. Rohan Deshmukh",
+        prescription_date="2026-12-18",
+        summary="Antibiotic and symptomatic fever medication for acute URI.",
+        safety_review_notes=["Confirm penicillin allergy before starting Amoxil."],
+        medications=[
+            ExtractedMedicationSchema(
+                brand_name="Amoxil",
+                active_ingredient="Amoxicillin",
+                strength="500 mg",
+                route="oral",
+                purpose="Antibiotic for bacterial infections.",
+                usage_guidance="Take at evenly spaced times.",
+                side_effects=["Nausea", "Rash"],
+                food_warnings=["Can be taken with food."],
+                alcohol_warning="Avoid alcohol if it worsens stomach upset.",
+                driving_warning="Avoid driving if dizzy.",
+                schedule=ExtractedScheduleSchema(
+                    dosage="1 capsule",
+                    frequency="Twice daily for 5 days",
+                    timing=["morning", "night"],
+                    instructions="Complete the prescribed course unless advised otherwise.",
+                ),
+            ),
+            ExtractedMedicationSchema(
+                brand_name="Crocin",
+                active_ingredient="Paracetamol",
+                strength="650 mg",
+                route="oral",
+                purpose="Fever and mild pain relief.",
+                usage_guidance="Do not exceed daily dose.",
+                side_effects=["Nausea"],
+                food_warnings=["Avoid duplicate paracetamol cold products."],
+                alcohol_warning="Avoid alcohol due to liver risk.",
+                driving_warning="Usually non-drowsy.",
+                schedule=ExtractedScheduleSchema(
+                    dosage="1 tablet",
+                    frequency="As needed (max 3/day)",
+                    timing=["as_needed"],
+                    instructions="Take after food.",
+                ),
+            ),
+        ],
+        interactions=[
+            ExtractedInteractionSchema(
+                severity="info",
+                title="No major interaction expected",
+                message="Amoxicillin and paracetamol do not typically interact significantly.",
+            )
+        ],
+    )
 
 
 class PrescriptionAnalysisApiTests(APITestCase):
@@ -35,7 +97,10 @@ class PrescriptionAnalysisApiTests(APITestCase):
             analysis_handoff={"ready_for": "prescription_analysis", "status": "pending"},
         )
 
-    def test_create_prescription_analysis_extracts_medications_and_timeline(self):
+    @patch("medication_intelligence.services.generate_structured")
+    def test_create_prescription_analysis_extracts_medications_and_timeline(self, mock_generate):
+        mock_generate.return_value = (_sample_prescription_extraction(), "gemini-3.1-flash-lite")
+
         response = self.client.post(
             "/api/v1/prescriptions/analyses/",
             {"document_id": self.document.id},
@@ -45,6 +110,8 @@ class PrescriptionAnalysisApiTests(APITestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.data["status"], PrescriptionAnalysis.ProcessingStatus.COMPLETED)
         self.assertEqual(response.data["model_name"], "gemini-3.1-flash-lite")
+        self.assertEqual(response.data["prescribed_by"], "Dr. Rohan Deshmukh")
+        self.assertEqual(response.data["analysis_payload"]["source"], "gemini_live")
         self.assertEqual(len(response.data["medications"]), 2)
         self.assertTrue(response.data["medications"][0]["schedules"])
         self.assertGreaterEqual(len(response.data["medication_warnings"]), 1)
@@ -65,6 +132,23 @@ class PrescriptionAnalysisApiTests(APITestCase):
             analysis.id,
         )
 
+    @patch("medication_intelligence.services.generate_structured")
+    def test_gemini_failure_marks_analysis_and_document_failed(self, mock_generate):
+        mock_generate.side_effect = GeminiServiceError("Invalid API key")
+
+        response = self.client.post(
+            "/api/v1/prescriptions/analyses/",
+            {"document_id": self.document.id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("Invalid API key", response.data["detail"])
+        analysis = PrescriptionAnalysis.objects.get(owner=self.user)
+        self.assertEqual(analysis.status, PrescriptionAnalysis.ProcessingStatus.FAILED)
+        self.document.refresh_from_db()
+        self.assertEqual(self.document.status, MedicalDocument.ProcessingStatus.FAILED)
+
     def test_rejects_non_prescription_document(self):
         report = MedicalDocument.objects.create(
             owner=self.user,
@@ -84,7 +168,10 @@ class PrescriptionAnalysisApiTests(APITestCase):
 
         self.assertEqual(response.status_code, 400)
 
-    def test_allergy_match_creates_critical_warning(self):
+    @patch("medication_intelligence.services.generate_structured")
+    def test_allergy_match_creates_critical_warning(self, mock_generate):
+        mock_generate.return_value = (_sample_prescription_extraction(), "gemini-3.1-flash-lite")
+
         profile = HealthProfile.objects.create(user=self.user, privacy_consent=True)
         Allergy.objects.create(
             profile=profile,
@@ -101,6 +188,28 @@ class PrescriptionAnalysisApiTests(APITestCase):
 
         self.assertEqual(response.status_code, 201)
         self.assertTrue(response.data["safety_review_required"])
+        self.assertTrue(
+            MedicationWarning.objects.filter(
+                analysis__owner=self.user,
+                warning_type=MedicationWarning.WarningType.ALLERGY,
+                severity=MedicationWarning.Severity.CRITICAL,
+            ).exists()
+        )
+
+    @patch("medication_intelligence.services.generate_structured")
+    def test_penicillin_allergy_matches_amoxicillin(self, mock_generate):
+        mock_generate.return_value = (_sample_prescription_extraction(), "gemini-3.1-flash-lite")
+
+        profile = HealthProfile.objects.create(user=self.user, privacy_consent=True)
+        Allergy.objects.create(profile=profile, name="Penicillin", reaction="Hives", severity="high")
+
+        response = self.client.post(
+            "/api/v1/prescriptions/analyses/",
+            {"document_id": self.document.id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
         self.assertTrue(
             MedicationWarning.objects.filter(
                 analysis__owner=self.user,
@@ -138,7 +247,10 @@ class PrescriptionAnalysisApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, [])
 
-    def test_status_endpoint_returns_summary(self):
+    @patch("medication_intelligence.services.generate_structured")
+    def test_status_endpoint_returns_summary(self, mock_generate):
+        mock_generate.return_value = (_sample_prescription_extraction(), "gemini-3.1-flash-lite")
+
         create_response = self.client.post(
             "/api/v1/prescriptions/analyses/",
             {"document_id": self.document.id},
