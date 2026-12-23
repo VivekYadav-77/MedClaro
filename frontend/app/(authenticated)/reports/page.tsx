@@ -117,6 +117,8 @@ export default function ReportsPage() {
   const router = useRouter();
   const { token, isReady, isSignedIn } = useSession();
   const markersSectionRef = useRef<HTMLElement | null>(null);
+  const resultPaneRef = useRef<HTMLDivElement | null>(null);
+  const [highlightResult, setHighlightResult] = useState(false);
   const [documents, setDocuments] = useState<VaultDocument[]>([]);
   const [documentId, setDocumentId] = useState("");
   const [analyses, setAnalyses] = useState<ReportAnalysis[]>([]);
@@ -285,6 +287,21 @@ export default function ReportsPage() {
     }
   }
 
+  function openAnalysisResult(analysis: ReportAnalysis) {
+    setSelectedId(analysis.id);
+    setMarkerFilter("all");
+    setMarkerQuery("");
+    setExpandedMarker(pickDefaultExpandedMarker(analysis));
+    setHighlightResult(true);
+    window.setTimeout(() => {
+      if (resultPaneRef.current) {
+        resultPaneRef.current.scrollTo({ top: 0, behavior: "smooth" });
+        resultPaneRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }, 30);
+    window.setTimeout(() => setHighlightResult(false), 1400);
+  }
+
   function jumpToMarkerFilter(nextFilter: string) {
     setMarkerFilter(nextFilter);
     markersSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -362,8 +379,8 @@ export default function ReportsPage() {
         }
       />
 
-      <div className="mx-auto grid max-w-6xl gap-6 px-6 py-8 lg:grid-cols-[340px_minmax(0,1fr)] lg:px-8">
-        <aside className="space-y-5 print:hidden">
+      <div className="mx-auto grid max-w-6xl gap-6 px-6 py-8 lg:grid-cols-[340px_minmax(0,1fr)] lg:items-start lg:px-8 print:block">
+        <aside className="space-y-5 lg:sticky lg:top-6 print:hidden">
           <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={runAnalysis}>
             <SectionHeader
               icon={ClipboardList}
@@ -405,15 +422,12 @@ export default function ReportsPage() {
                 <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
                   <span className="inline-flex items-center gap-1.5 font-medium">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-claro-mint" aria-hidden />
-                    Already analyzed
+                    {selected?.id === existingAnalysisForSelectedDoc.id ? "Currently viewing" : "Already analyzed"}
                   </span>
                   <button
-                    className="font-semibold underline"
+                    className="rounded px-2 py-1 font-semibold text-emerald-900 underline transition hover:bg-emerald-100"
                     type="button"
-                    onClick={() => {
-                      setSelectedId(existingAnalysisForSelectedDoc.id);
-                      setExpandedMarker(pickDefaultExpandedMarker(existingAnalysisForSelectedDoc));
-                    }}
+                    onClick={() => openAnalysisResult(existingAnalysisForSelectedDoc)}
                   >
                     View result
                   </button>
@@ -443,7 +457,7 @@ export default function ReportsPage() {
 
           <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
             <SectionHeader icon={FileText} title="Report History" description={`${analyses.length} saved analyses`} />
-            <div className="mt-4 space-y-2.5">
+            <div className="mt-4 max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
               {analyses.length === 0 ? (
                 <EmptyState title="No analyses yet" message="Upload a lab report above to get started." />
               ) : (
@@ -458,10 +472,8 @@ export default function ReportsPage() {
                       key={analysis.id}
                       type="button"
                       onClick={() => {
-                        setSelectedId(analysis.id);
-                        setMarkerFilter("all");
-                        setMarkerQuery("");
-                        setExpandedMarker(pickDefaultExpandedMarker(analysis));
+                        setDocumentId(String(analysis.document));
+                        openAnalysisResult(analysis);
                       }}
                     >
                       <span className="block truncate font-semibold text-claro-ink">{analysis.document_title}</span>
@@ -499,9 +511,17 @@ export default function ReportsPage() {
             </SafetyNotice>
           </section>
         ) : (
-          <section className="space-y-6">
+          <div
+            ref={resultPaneRef}
+            className="space-y-6 lg:max-h-[calc(100vh-140px)] lg:overflow-y-auto lg:pr-2 print:max-h-none print:overflow-visible"
+          >
             {/* Hero Plain-English Summary */}
-            <section className="rounded-md border border-claro-border bg-white p-6 shadow-panel">
+            <section
+              className={cn(
+                "rounded-md border bg-white p-6 shadow-panel transition",
+                highlightResult ? "border-claro-blue ring-2 ring-blue-200" : "border-claro-border"
+              )}
+            >
               <div className="flex flex-col gap-5 md:flex-row md:items-start md:justify-between">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -688,7 +708,7 @@ export default function ReportsPage() {
                 </div>
               </details>
             </div>
-          </section>
+          </div>
         )}
       </div>
     </main>
@@ -816,7 +836,7 @@ function BiomarkerAccordion({
   onToggle: (id: number) => void;
 }) {
   return (
-    <div className="mt-5 space-y-3">
+    <div className="mt-5 max-h-[540px] space-y-3 overflow-y-auto pr-1 print:max-h-none print:overflow-visible">
       {biomarkers.length === 0 ? (
         <EmptyState title="No matching biomarkers" message="Try clearing your search or choosing 'All' markers." />
       ) : (

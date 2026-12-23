@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -155,6 +155,8 @@ export default function PrescriptionsPage() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [medicineScope, setMedicineScope] = useState<"selected" | "all">("selected");
   const [highlightedMedId, setHighlightedMedId] = useState<number | null>(null);
+  const [highlightResult, setHighlightResult] = useState(false);
+  const resultPaneRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState<"idle" | "loading" | "analyzing" | "loaded" | "error">("loading");
   const [message, setMessage] = useState("");
 
@@ -305,6 +307,19 @@ export default function PrescriptionsPage() {
     }
   }
 
+  function openAnalysisResult(analysis: PrescriptionAnalysis) {
+    setSelectedId(analysis.id);
+    setMedicineScope("selected");
+    setHighlightResult(true);
+    window.setTimeout(() => {
+      if (resultPaneRef.current) {
+        resultPaneRef.current.scrollTo({ top: 0, behavior: "smooth" });
+        resultPaneRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }, 30);
+    window.setTimeout(() => setHighlightResult(false), 1400);
+  }
+
   function jumpToMedication(medId: number | null) {
     if (!medId) return;
     setMedicineScope("selected");
@@ -363,8 +378,8 @@ export default function PrescriptionsPage() {
         }
       />
 
-      <div className="mx-auto grid max-w-6xl gap-6 px-6 py-8 lg:grid-cols-[340px_minmax(0,1fr)] lg:px-8">
-        <aside className="space-y-5">
+      <div className="mx-auto grid max-w-6xl gap-6 px-6 py-8 lg:grid-cols-[340px_minmax(0,1fr)] lg:items-start lg:px-8">
+        <aside className="space-y-5 lg:sticky lg:top-6">
           <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={runAnalysis}>
             <SectionHeader
               icon={FileText}
@@ -406,15 +421,12 @@ export default function PrescriptionsPage() {
                 <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
                   <span className="inline-flex items-center gap-1.5 font-medium">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-claro-mint" aria-hidden />
-                    Already analyzed
+                    {selected?.id === existingAnalysisForDoc.id ? "Currently viewing" : "Already analyzed"}
                   </span>
                   <button
-                    className="font-semibold underline"
+                    className="rounded px-2 py-1 font-semibold text-emerald-900 underline transition hover:bg-emerald-100"
                     type="button"
-                    onClick={() => {
-                      setSelectedId(existingAnalysisForDoc.id);
-                      setMedicineScope("selected");
-                    }}
+                    onClick={() => openAnalysisResult(existingAnalysisForDoc)}
                   >
                     View result
                   </button>
@@ -444,7 +456,7 @@ export default function PrescriptionsPage() {
 
           <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
             <SectionHeader icon={FileText} title="Prescription History" description={`${analyses.length} saved analyses`} />
-            <div className="mt-4 space-y-2.5">
+            <div className="mt-4 max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
               {analyses.length ? (
                 analyses.map((analysis) => {
                   const isFailed = analysis.status === "failed";
@@ -458,8 +470,8 @@ export default function PrescriptionsPage() {
                       key={analysis.id}
                       type="button"
                       onClick={() => {
-                        setSelectedId(analysis.id);
-                        setMedicineScope("selected");
+                        setDocumentId(String(analysis.document));
+                        openAnalysisResult(analysis);
                       }}
                     >
                       <span className="block truncate font-semibold text-claro-ink">{analysis.document_title}</span>
@@ -511,9 +523,17 @@ export default function PrescriptionsPage() {
             </SafetyNotice>
           </section>
         ) : (
-          <section className="space-y-6">
+          <div
+            ref={resultPaneRef}
+            className="space-y-6 lg:max-h-[calc(100vh-140px)] lg:overflow-y-auto lg:pr-2"
+          >
             {/* 1. Prescription Header Summary FIRST for clear context */}
-            <section className="rounded-md border border-claro-border bg-white p-6 shadow-panel">
+            <section
+              className={cn(
+                "rounded-md border bg-white p-6 shadow-panel transition",
+                highlightResult ? "border-claro-blue ring-2 ring-blue-200" : "border-claro-border"
+              )}
+            >
               <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -583,7 +603,7 @@ export default function PrescriptionsPage() {
                 <p className="mt-1 text-sm text-slate-700">
                   Review these before starting or refilling this prescription. Minor cautions are listed inside each medicine card below.
                 </p>
-                <div className="mt-4 space-y-3">
+                <div className="mt-4 max-h-[300px] space-y-3 overflow-y-auto pr-1">
                   {prominentWarnings.map((warning) => (
                     <article className="rounded-md border border-white/80 bg-white p-4 shadow-sm" key={warning.id}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -684,7 +704,7 @@ export default function PrescriptionsPage() {
                   ]}
                 />
               </div>
-              <div className="mt-5 space-y-4">
+              <div className="mt-5 max-h-[600px] space-y-4 overflow-y-auto pr-1">
                 {displayedMedications.length ? (
                   displayedMedications.map((medication) => (
                     <MedicationCard
@@ -738,7 +758,7 @@ export default function PrescriptionsPage() {
                 </div>
               </details>
             </div>
-          </section>
+          </div>
         )}
       </div>
     </main>
