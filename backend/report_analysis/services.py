@@ -17,7 +17,7 @@ from documents.models import MedicalDocument
 from .models import BiomarkerResult, ReportAnalysis
 
 
-PROMPT_VERSION = "report-analysis-v2-gemini"
+PROMPT_VERSION = "report-analysis-v3-gemini"
 DISCLAIMER = (
     "This AI report analysis is educational support and is not a diagnosis. "
     "Use it to prepare questions for a qualified clinician, especially for "
@@ -25,20 +25,30 @@ DISCLAIMER = (
 )
 
 SYSTEM_INSTRUCTION = (
-    "You are MedClaro's clinical document extraction and educational explanation engine. "
+    "You are MedClaro's clinical document extraction and patient-communication engine. "
     "Extract ONLY biomarkers and values actually present in the attached medical report. "
-    "Never invent lab results or diagnose a disease. Frame findings as educational "
-    "discussion points for a qualified clinician. Always respect the patient's dietary "
-    "preference and preferred explanation language when provided."
+    "Never invent lab results or diagnose a disease. Write clearly, calmly, and empathetically "
+    "as educational discussion points for a qualified clinician. Respect the patient's dietary "
+    "preference, known conditions, age, sex, and preferred explanation language when provided."
 )
 
 
 class BiomarkerExplanationsSchema(BaseModel):
-    explain_to_grandma: str = Field(description="Warm, jargon-free explanation anyone can understand.")
-    simple: str = Field(description="Short plain-language explanation referencing value and range.")
-    detailed: str = Field(description="Clear clinical meaning and common non-diagnostic factors.")
-    medical_student: str = Field(description="Interpretation context, differentials to consider, follow-up labs.")
-    doctor_mode: str = Field(description="Concise structured clinical summary with value, range, and status.")
+    explain_to_grandma: str = Field(
+        description="1-2 warm, everyday sentences using simple analogies and zero medical jargon."
+    )
+    simple: str = Field(
+        description="1-2 plain-language sentences stating the exact value, reference range, and whether it looks normal or off."
+    )
+    detailed: str = Field(
+        description="2-3 clear sentences explaining what the marker measures and common non-diagnostic factors that affect it."
+    )
+    medical_student: str = Field(
+        description="Concise technical interpretation noting physiological context, differentials to consider, and confirmatory labs."
+    )
+    doctor_mode: str = Field(
+        description="Ultra-concise telegraphic clinical line: code/name, value+unit, ref range, flag, and key clinical consideration."
+    )
 
 
 class ExtractedBiomarkerSchema(BaseModel):
@@ -48,13 +58,25 @@ class ExtractedBiomarkerSchema(BaseModel):
     unit: str = ""
     normal_range: str = ""
     status: Literal["low", "normal", "high", "critical", "unknown"] = "unknown"
-    severity: int = Field(ge=0, le=4, description="0=normal, 1=mild/borderline, 2=moderate abnormal, 3=high concern, 4=critical")
+    severity: int = Field(
+        ge=0,
+        le=4,
+        description="0=normal, 1=borderline/mildly abnormal, 2=clearly high/low needing follow-up, 3=markedly abnormal, 4=critical/urgent",
+    )
     summary: str = ""
     explanations: BiomarkerExplanationsSchema
     recommendations: list[str] = Field(default_factory=list)
 
 
 class ReportExtractionSchema(BaseModel):
+    overall_summary: str = Field(
+        default="",
+        description="2-3 warm, plain-English sentences answering 'How do my results look overall?' referencing the main pattern.",
+    )
+    priority_actions: list[str] = Field(
+        default_factory=list,
+        description="Top 3 concrete, prioritized next steps for the patient.",
+    )
     key_findings: list[str] = Field(default_factory=list)
     food_guidance: list[str] = Field(default_factory=list)
     lifestyle_guidance: list[str] = Field(default_factory=list)
@@ -66,6 +88,8 @@ class ReportExtractionSchema(BaseModel):
 VALID_MARKER_STATUSES = {
     choice.value for choice in BiomarkerResult.MarkerStatus
 }
+
+SEVERITY_PENALTIES = {0: 0, 1: 4, 2: 10, 3: 20, 4: 35}
 
 
 def run_report_analysis(document: MedicalDocument, owner) -> ReportAnalysis:
@@ -113,10 +137,23 @@ def _persist_analysis(
         raise GeminiServiceError(message)
 
     normalized_markers = [_normalize_marker(marker) for marker in biomarkers]
+    # Sort abnormal / highest severity first so the most actionable rows lead.
+    normalized_markers.sort(key=lambda item: (-item["severity"], item["name"].lower()))
+
+    status_counts = _count_statuses(normalized_markers)
     health_score = _score_from_markers(normalized_markers)
     health_status = _status_from_markers(normalized_markers)
+    score_explanation = _score_explanation(status_counts, len(normalized_markers))
     high_markers = [item for item in normalized_markers if item["severity"] >= 2]
     safety_required = bool(high_markers or health_status == ReportAnalysis.HealthStatus.CRITICAL)
+
+    overall_summary = (
+        extracted.overall_summary.strip()
+        or _fallback_summary(status_counts, normalized_markers)
+    )
+    priority_actions = _clean_str_list(extracted.priority_actions)[:3]
+    if not priority_actions:
+        priority_actions = _clean_str_list(extracted.doctor_prompts)[:3]
 
     analysis.model_name = model_name
     analysis.health_score = health_score
@@ -135,13 +172,17 @@ def _persist_analysis(
         _clean_str_list(extracted.safety_review_notes),
     )
     analysis.analysis_payload = {
-        "schema_version": "2026-12-23",
+        "schema_version": "2026-12-23-v3",
         "source": "gemini_live",
         "model": model_name,
         "prompt_version": PROMPT_VERSION,
         "source_document_id": analysis.document_id,
         "source_document_filename": analysis.source_document_reference,
         "extracted_biomarker_count": len(normalized_markers),
+        "overall_summary": overall_summary,
+        "priority_actions": priority_actions,
+        "status_counts": status_counts,
+        "score_explanation": score_explanation,
         "explanation_levels": [
             "explain_to_grandma",
             "simple",
@@ -211,15 +252,18 @@ def _build_prompt(document: MedicalDocument, patient_context: str) -> str:
         f"Document title: {document.title}\n"
         f"Filename: {document.original_filename}\n"
         f"Recorded source date: {source_date}\n\n"
-        f"Patient profile context (use only for personalization, never override lab values):\n"
+        f"Patient profile context (use for personalization, never override lab values):\n"
         f"{patient_context}\n\n"
         "Instructions:\n"
         "1. Extract EVERY single lab biomarker/test row present in the document — do NOT skip or omit normal rows (include all CBC, lipid, glycemic, thyroid, vitamin, liver, kidney, and electrolyte rows shown) — with exact value, unit, and printed reference range.\n"
         "2. Set `status` strictly to one of: low, normal, high, critical, unknown.\n"
         "3. Set `severity`: 0 for normal, 1 for borderline/mildly abnormal, 2 for clearly high/low needing follow-up, 3 for markedly abnormal, 4 for critical/urgent.\n"
-        "4. Populate all 5 explanation levels (explain_to_grandma, simple, detailed, medical_student, doctor_mode) for every biomarker.\n"
-        "5. Provide concise, non-diagnostic `key_findings`, `food_guidance`, `lifestyle_guidance`, `doctor_prompts`, and `safety_review_notes`.\n"
-        "6. Keep every `summary` under 240 characters."
+        "4. Write `overall_summary` (2-3 calm, plain-English sentences answering 'How do my results look overall?') highlighting what is reassuring and what deserves attention.\n"
+        "5. Write `priority_actions`: exactly 3 short, practical, ranked next steps tailored to the abnormal findings.\n"
+        "6. Make the 5 explanation levels (`explain_to_grandma`, `simple`, `detailed`, `medical_student`, `doctor_mode`) clearly DIFFERENT in tone, vocabulary, and depth — never repeat the same sentence across levels.\n"
+        "7. Make `food_guidance` concrete and tailored to the patient's food preference (e.g., if vegetarian, suggest only vegetarian sources — never recommend fish/meat). Avoid vague filler like 'eat a balanced diet'.\n"
+        "8. Tie EVERY `doctor_prompts` question directly to specific abnormal markers and exact numeric values from this report (e.g., 'With LDL at 154 mg/dL and HbA1c at 6.1%, should I repeat both in 3 months?').\n"
+        "9. Keep every biomarker `summary` under 240 characters."
     )
 
 
@@ -258,9 +302,45 @@ def _normalize_marker(marker: ExtractedBiomarkerSchema) -> dict:
     }
 
 
+def _count_statuses(markers: list[dict]) -> dict[str, int]:
+    counts = {"normal": 0, "low": 0, "high": 0, "critical": 0, "unknown": 0}
+    for marker in markers:
+        key = marker["status"] if marker["status"] in counts else "unknown"
+        counts[key] += 1
+    return counts
+
+
 def _score_from_markers(markers: list[dict]) -> int:
-    penalty = sum(item["severity"] * 8 for item in markers)
+    penalty = sum(SEVERITY_PENALTIES.get(item["severity"], 0) for item in markers)
     return max(0, min(100, 100 - penalty))
+
+
+def _score_explanation(status_counts: dict[str, int], total: int) -> str:
+    normal = status_counts["normal"]
+    off = status_counts["low"] + status_counts["high"] + status_counts["critical"]
+    if off == 0:
+        return f"All {total} extracted markers are within expected reference ranges."
+    parts = [f"{normal} normal"]
+    if status_counts["high"]:
+        parts.append(f"{status_counts['high']} high")
+    if status_counts["low"]:
+        parts.append(f"{status_counts['low']} low")
+    if status_counts["critical"]:
+        parts.append(f"{status_counts['critical']} critical")
+    return f"Based on {total} extracted markers ({', '.join(parts)})."
+
+
+def _fallback_summary(status_counts: dict[str, int], markers: list[dict]) -> str:
+    abnormal = [m["name"] for m in markers if m["status"] in {"high", "low", "critical"}][:3]
+    if not abnormal:
+        return (
+            f"All {status_counts['normal']} extracted markers look within normal reference ranges. "
+            "Continue routine follow-up with your doctor as advised."
+        )
+    return (
+        f"{status_counts['normal']} of {len(markers)} markers look normal. "
+        f"{', '.join(abnormal)} are outside the typical range and are worth discussing with your doctor."
+    )
 
 
 def _status_from_markers(markers: list[dict]) -> str:
@@ -275,13 +355,13 @@ def _status_from_markers(markers: list[dict]) -> str:
 def _safety_notes(health_status: str, high_markers: list[dict], extra_notes: list[str]) -> list[str]:
     notes = [
         "Avoided diagnosis language and framed findings as discussion points.",
-        "Included clinician follow-up prompts for abnormal markers.",
+        "Included clinician follow-up prompts tied to abnormal markers.",
     ]
     if health_status == ReportAnalysis.HealthStatus.CRITICAL:
         notes.append("Critical marker detected — advise urgent medical review.")
     elif high_markers:
         notes.append(
-            f"{len(high_markers)} moderate-to-high abnormal marker(s) triggered safety review metadata."
+            f"{len(high_markers)} moderate-to-high abnormal marker(s) flagged for follow-up review."
         )
     for note in extra_notes:
         if note not in notes:

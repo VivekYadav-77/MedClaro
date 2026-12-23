@@ -25,23 +25,61 @@ from .models import (
 )
 
 
-PROMPT_VERSION = "prescription-analysis-v2-gemini"
+PROMPT_VERSION = "prescription-analysis-v3-gemini"
 
 SYSTEM_INSTRUCTION = (
-    "You are MedClaro's clinical prescription extraction and educational safety engine. "
+    "You are MedClaro's clinical prescription extraction and patient-safety engine. "
     "Extract ONLY medications actually written in the attached prescription document. "
-    "Never invent prescriptions, change a doctor's prescribed dose, or give a diagnosis. "
-    "Frame warnings and interactions as educational review prompts for a qualified clinician or pharmacist."
+    "Never invent prescriptions, alter a doctor's prescribed dose, or diagnose a disease. "
+    "Write warm, crystal-clear, actionable educational explanations and frame warnings "
+    "and interactions as review prompts for a qualified clinician or pharmacist."
 )
 
 PENICILLIN_CLASS_TERMS = ("amoxicillin", "ampicillin", "penicillin", "co-amoxiclav", "augmentin")
+
+BENIGN_DRIVING_PHRASES = (
+    "non-drowsy",
+    "non drowsy",
+    "no restriction",
+    "no usual",
+    "usually safe",
+    "does not usually affect",
+    "minimal effect",
+    "unlikely to affect",
+    "none expected",
+    "not expected to impair",
+)
+
+BENIGN_ALCOHOL_PHRASES = (
+    "no known restriction",
+    "no restriction",
+    "none expected",
+    "no major interaction",
+)
+
+FOOD_RELATION_LABELS = {
+    "before_food": "Before food",
+    "with_food": "With food",
+    "after_food": "After food",
+    "empty_stomach": "Empty stomach",
+    "any": "Any time",
+}
 
 
 class ExtractedScheduleSchema(BaseModel):
     dosage: str = ""
     frequency: str = ""
-    timing: list[str] = Field(default_factory=list)
+    duration: str = Field(default="", description="e.g. '5 days', '30 days', '8 weeks', or 'Ongoing'.")
+    food_relation: Literal["before_food", "with_food", "after_food", "empty_stomach", "any"] = "any"
+    timing: list[str] = Field(
+        default_factory=list,
+        description="Subset of: morning, afternoon, evening, night, as_needed.",
+    )
     instructions: str = ""
+    missed_dose_note: str = Field(
+        default="",
+        description="Short safe guidance on what to do if a dose is missed (never advise doubling up).",
+    )
 
 
 class ExtractedMedicationSchema(BaseModel):
@@ -72,7 +110,14 @@ class PrescriptionExtractionSchema(BaseModel):
         default=None,
         description="ISO date YYYY-MM-DD printed on the prescription, or null if not visible.",
     )
-    summary: str = ""
+    summary: str = Field(
+        default="",
+        description="2 plain-English sentences summarizing what this prescription treats, total duration, and key safety takeaway.",
+    )
+    doctor_questions: list[str] = Field(
+        default_factory=list,
+        description="3-4 specific, practical questions for the prescribing doctor or pharmacist.",
+    )
     safety_review_notes: list[str] = Field(default_factory=list)
     medications: list[ExtractedMedicationSchema] = Field(default_factory=list)
     interactions: list[ExtractedInteractionSchema] = Field(default_factory=list)
@@ -126,7 +171,6 @@ def _persist_prescription_analysis(
 
     today = timezone.now().date()
     parsed_date = _parse_iso_date(extracted.prescription_date)
-    # Prefer an explicit source_date uploaded with the vault document; otherwise use date read from PDF.
     prescription_date = analysis.document.source_date or parsed_date or today
     expiry_date = prescription_date + timedelta(days=30)
 
@@ -139,17 +183,6 @@ def _persist_prescription_analysis(
         extracted.summary.strip()
         or f"Extracted {len(extracted.medications)} medication(s) from {analysis.source_document_reference}."
     )
-    analysis.analysis_payload = {
-        "schema_version": "2026-12-23",
-        "source": "gemini_live",
-        "model": model_name,
-        "prompt_version": PROMPT_VERSION,
-        "source_document_id": analysis.document_id,
-        "source_document_filename": analysis.source_document_reference,
-        "extracted_medication_count": len(extracted.medications),
-        "parsed_prescription_date": parsed_date.isoformat() if parsed_date else None,
-        "interaction_severity_categories": ["info", "low", "moderate", "high", "critical"],
-    }
     analysis.failure_reason = ""
     analysis.completed_at = timezone.now()
     analysis.status = PrescriptionAnalysis.ProcessingStatus.COMPLETED
@@ -158,12 +191,28 @@ def _persist_prescription_analysis(
     analysis.medications.all().delete()
     analysis.medication_warnings.all().delete()
 
+    daily_schedule: dict[str, list[dict]] = {
+        "morning": [],
+        "afternoon": [],
+        "evening": [],
+        "night": [],
+        "as_needed": [],
+    }
+
     for index, item in enumerate(extracted.medications, start=1):
         brand_name = item.brand_name.strip()[:160]
         active_ingredient = (item.active_ingredient.strip() or brand_name)[:160]
         route = item.route.lower().strip()
         if route not in VALID_ROUTES:
             route = Medication.Route.ORAL
+
+        food_relation = item.schedule.food_relation if item.schedule.food_relation in FOOD_RELATION_LABELS else "any"
+        duration = item.schedule.duration.strip()[:80]
+        missed_dose_note = (
+            item.schedule.missed_dose_note.strip()
+            or "If you miss a dose, take it when you remember unless it is close to the next scheduled dose. Never double up."
+        )
+        normalized_timing = _normalize_timing(item.schedule.timing, item.schedule.frequency)
 
         medication = Medication.objects.create(
             owner=analysis.owner,
@@ -185,11 +234,12 @@ def _persist_prescription_analysis(
             duplicate_key=_normalize_duplicate_key(active_ingredient),
             sort_order=index,
         )
+        dosage = (item.schedule.dosage.strip() or "As prescribed")[:120]
         MedicationSchedule.objects.create(
             medication=medication,
-            dosage=(item.schedule.dosage.strip() or "As prescribed")[:120],
+            dosage=dosage,
             frequency=(item.schedule.frequency.strip() or "As directed by doctor")[:160],
-            timing=_clean_str_list(item.schedule.timing),
+            timing=normalized_timing,
             start_date=prescription_date,
             end_date=expiry_date,
             reminder_status=MedicationSchedule.ReminderStatus.PLANNED,
@@ -198,14 +248,31 @@ def _persist_prescription_analysis(
                 "channels": [],
                 "timezone": "user_profile_or_device",
                 "planning_note": "Notification delivery is planned for a later phase.",
+                "duration": duration,
+                "food_relation": food_relation,
+                "food_relation_label": FOOD_RELATION_LABELS[food_relation],
+                "missed_dose_note": missed_dose_note,
             },
             instructions=(item.schedule.instructions.strip() or item.usage_guidance.strip()),
         )
-        _create_common_warnings(analysis, medication, item)
+
+        for slot in normalized_timing:
+            daily_schedule[slot].append(
+                {
+                    "medication_id": medication.id,
+                    "brand_name": brand_name,
+                    "strength": medication.strength,
+                    "dosage": dosage,
+                    "food_relation_label": FOOD_RELATION_LABELS[food_relation],
+                    "duration": duration,
+                }
+            )
+
+        _create_actionable_common_warnings(analysis, medication, item)
 
     _create_duplicate_warnings(analysis)
     _create_interaction_warnings(analysis, extracted.interactions)
-    _create_allergy_warnings(analysis)
+    allergy_matches = _create_allergy_warnings(analysis)
 
     if analysis.is_expired:
         MedicationWarning.objects.create(
@@ -217,8 +284,15 @@ def _persist_prescription_analysis(
                 f"This prescription is dated {prescription_date.isoformat()}, "
                 "which is older than the default 30-day review window."
             ),
-            action_prompt="Confirm with your doctor before using medicines from an old prescription.",
+            action_prompt="Confirm with your doctor before using or refilling medicines from this prescription.",
         )
+
+    allergy_check_summary = _build_allergy_summary(analysis.owner, allergy_matches)
+    doctor_questions = _build_doctor_questions(
+        extracted.doctor_questions,
+        allergy_matches,
+        analysis.is_expired,
+    )
 
     high_risk = analysis.medication_warnings.filter(
         severity__in=[
@@ -231,6 +305,21 @@ def _persist_prescription_analysis(
         analysis,
         _clean_str_list(extracted.safety_review_notes),
     )
+    analysis.analysis_payload = {
+        "schema_version": "2026-12-23-v3",
+        "source": "gemini_live",
+        "model": model_name,
+        "prompt_version": PROMPT_VERSION,
+        "source_document_id": analysis.document_id,
+        "source_document_filename": analysis.source_document_reference,
+        "extracted_medication_count": len(extracted.medications),
+        "parsed_prescription_date": parsed_date.isoformat() if parsed_date else None,
+        "allergy_check_summary": allergy_check_summary,
+        "allergy_match_count": len(allergy_matches),
+        "doctor_questions": doctor_questions,
+        "daily_schedule": daily_schedule,
+        "interaction_severity_categories": ["info", "low", "moderate", "high", "critical"],
+    }
     analysis.warnings = [
         {
             "type": warning.warning_type,
@@ -241,7 +330,13 @@ def _persist_prescription_analysis(
         for warning in analysis.medication_warnings.all()
     ]
     analysis.save(
-        update_fields=["safety_review_required", "safety_review_notes", "warnings", "updated_at"]
+        update_fields=[
+            "safety_review_required",
+            "safety_review_notes",
+            "analysis_payload",
+            "warnings",
+            "updated_at",
+        ]
     )
 
     analysis.document.status = MedicalDocument.ProcessingStatus.ANALYZED
@@ -289,37 +384,42 @@ def _build_prompt(document: MedicalDocument, patient_context: str) -> str:
         f"{patient_context}\n\n"
         "Instructions:\n"
         "1. Extract the prescribing doctor's name (`prescribed_by`) and the prescription date in YYYY-MM-DD (`prescription_date`, or null if unclear).\n"
-        "2. Extract EVERY medication written in the prescription with `brand_name`, generic `active_ingredient`, `strength`, `route`, `purpose`, `usage_guidance`, `side_effects`, `food_warnings`, `alcohol_warning`, `driving_warning`, `pregnancy_breastfeeding_note`, and `schedule` (`dosage`, `frequency`, `timing`, `instructions`).\n"
-        "3. In `interactions`, include any potential drug-drug interactions between the prescribed medications, or note clearly (with severity 'info') if no major interactions are expected.\n"
-        "4. Include concise, non-diagnostic `summary` and `safety_review_notes`.\n"
-        "5. Keep `purpose`, `alcohol_warning`, and `driving_warning` under 220 characters each."
+        "2. Write `summary`: 2 warm, plain-English sentences explaining what this prescription is for, overall duration, and the most important safety takeaway.\n"
+        "3. Extract EVERY medication written in the prescription with `brand_name`, generic `active_ingredient`, `strength`, `route`, `purpose`, `usage_guidance`, `side_effects`, `food_warnings`, `alcohol_warning`, `driving_warning`, `pregnancy_breastfeeding_note`, and `schedule` (`dosage`, `frequency`, `duration`, `food_relation`, `timing`, `instructions`, `missed_dose_note`).\n"
+        "4. For `schedule.timing`, use only values from: morning, afternoon, evening, night, as_needed (mapped accurately from the prescription text).\n"
+        "5. In `interactions`, include any clinically meaningful drug-drug interactions between these medications (or a single `info` entry if no major interactions are expected).\n"
+        "6. Write 3-4 specific `doctor_questions` tied to the actual medicines, patient conditions, or allergies.\n"
+        "7. Keep `purpose`, `alcohol_warning`, and `driving_warning` under 220 characters each."
     )
 
 
-def _create_common_warnings(
+def _create_actionable_common_warnings(
     analysis: PrescriptionAnalysis,
     medication: Medication,
     item: ExtractedMedicationSchema,
 ) -> None:
-    if item.alcohol_warning.strip():
+    alcohol_text = item.alcohol_warning.strip()
+    if alcohol_text and not _is_benign_note(alcohol_text, BENIGN_ALCOHOL_PHRASES):
         MedicationWarning.objects.create(
             analysis=analysis,
             medication=medication,
             warning_type=MedicationWarning.WarningType.ALCOHOL,
             severity=MedicationWarning.Severity.LOW,
             title=f"Alcohol caution for {medication.brand_name}"[:180],
-            message=item.alcohol_warning.strip(),
+            message=alcohol_text,
             action_prompt="Ask a pharmacist or doctor if alcohol is safe with this medicine.",
         )
-    if item.driving_warning.strip():
+
+    driving_text = item.driving_warning.strip()
+    if driving_text and not _is_benign_note(driving_text, BENIGN_DRIVING_PHRASES):
         MedicationWarning.objects.create(
             analysis=analysis,
             medication=medication,
             warning_type=MedicationWarning.WarningType.DRIVING,
-            severity=MedicationWarning.Severity.INFO,
+            severity=MedicationWarning.Severity.LOW,
             title=f"Driving caution for {medication.brand_name}"[:180],
-            message=item.driving_warning.strip(),
-            action_prompt="Avoid driving if symptoms or side effects affect alertness.",
+            message=driving_text,
+            action_prompt="Avoid driving until you know how this medicine affects your alertness.",
         )
 
 
@@ -368,10 +468,10 @@ def _create_interaction_warnings(
         )
 
 
-def _create_allergy_warnings(analysis: PrescriptionAnalysis) -> None:
+def _create_allergy_warnings(analysis: PrescriptionAnalysis) -> list[str]:
     profile = getattr(analysis.owner, "health_profile", None)
     if not profile:
-        return
+        return []
 
     allergy_names = [
         allergy.name.strip().lower()
@@ -379,8 +479,9 @@ def _create_allergy_warnings(analysis: PrescriptionAnalysis) -> None:
         if allergy.name.strip()
     ]
     if not allergy_names:
-        return
+        return []
 
+    matches: list[str] = []
     for medication in analysis.medications.all():
         haystack = f"{medication.active_ingredient} {medication.brand_name}".lower()
         matched = None
@@ -398,6 +499,7 @@ def _create_allergy_warnings(analysis: PrescriptionAnalysis) -> None:
                 break
 
         if matched:
+            matches.append(f"{medication.brand_name} ({matched})")
             MedicationWarning.objects.create(
                 analysis=analysis,
                 medication=medication,
@@ -410,6 +512,72 @@ def _create_allergy_warnings(analysis: PrescriptionAnalysis) -> None:
                 ),
                 action_prompt="Do not start this medicine until a clinician confirms it is safe.",
             )
+    return matches
+
+
+def _build_allergy_summary(owner, matches: list[str]) -> str:
+    profile = getattr(owner, "health_profile", None)
+    if not profile or not Allergy.objects.filter(profile=profile).exists():
+        return "No allergies recorded in your profile yet — add allergies to enable automatic checks."
+    if matches:
+        return f"Urgent check: possible allergy match for {', '.join(matches)}."
+    return "No matches found against the allergies saved in your profile."
+
+
+def _build_doctor_questions(
+    ai_questions: list[str],
+    allergy_matches: list[str],
+    is_expired: bool,
+) -> list[str]:
+    questions = _clean_str_list(ai_questions)
+    if allergy_matches:
+        allergy_q = (
+            f"Given my recorded allergy match ({', '.join(allergy_matches)}), "
+            "what safer alternative should I take instead?"
+        )
+        questions.insert(0, allergy_q)
+    if is_expired:
+        expired_q = (
+            "This prescription is older than 30 days — should I still continue or get a renewed prescription?"
+        )
+        questions.append(expired_q)
+    return questions[:6]
+
+
+def _normalize_timing(raw_timing: list[str], frequency: str) -> list[str]:
+    valid_slots = ("morning", "afternoon", "evening", "night", "as_needed")
+    normalized: list[str] = []
+    for slot in raw_timing:
+        s = str(slot).strip().lower().replace(" ", "_").replace("-", "_")
+        if s in ("bedtime", "before_bed", "dinner"):
+            s = "night"
+        elif s in ("breakfast", "am"):
+            s = "morning"
+        elif s in ("lunch", "noon", "midday"):
+            s = "afternoon"
+        elif s in ("prn", "sos", "when_needed", "if_needed"):
+            s = "as_needed"
+        if s in valid_slots and s not in normalized:
+            normalized.append(s)
+
+    if not normalized:
+        freq_low = (frequency or "").lower()
+        if "needed" in freq_low or "prn" in freq_low or "sos" in freq_low:
+            return ["as_needed"]
+        if "twice" in freq_low or "2" in freq_low:
+            return ["morning", "night"]
+        if "thrice" in freq_low or "three" in freq_low or "3" in freq_low:
+            return ["morning", "afternoon", "night"]
+        if "night" in freq_low or "bedtime" in freq_low:
+            return ["night"]
+        return ["morning"]
+
+    return normalized
+
+
+def _is_benign_note(text: str, phrases: tuple[str, ...]) -> bool:
+    low = text.lower()
+    return any(phrase in low for phrase in phrases)
 
 
 def _safety_notes(analysis: PrescriptionAnalysis, extra_notes: list[str]) -> list[str]:

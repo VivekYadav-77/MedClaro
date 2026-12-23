@@ -20,6 +20,12 @@ User = get_user_model()
 
 def _sample_extraction() -> ReportExtractionSchema:
     return ReportExtractionSchema(
+        overall_summary="Your blood count looks healthy, while LDL cholesterol and HbA1c are mildly elevated and worth discussing with your doctor.",
+        priority_actions=[
+            "Share your LDL (154 mg/dL) and HbA1c (6.1%) with your clinician at your next visit.",
+            "Focus on high-fiber vegetarian meals like oats, dal, and vegetables.",
+            "Ask whether a repeat lipid and HbA1c panel in 3 months is recommended.",
+        ],
         key_findings=[
             "LDL cholesterol is above the usual target range.",
             "HbA1c is in the prediabetic range.",
@@ -122,7 +128,14 @@ class ReportAnalysisApiTests(APITestCase):
         self.assertEqual(response.data["health_status"], ReportAnalysis.HealthStatus.NEEDS_ATTENTION)
         self.assertEqual(response.data["model_name"], "gemini-3.1-flash-lite")
         self.assertEqual(response.data["analysis_payload"]["source"], "gemini_live")
+        self.assertTrue(response.data["analysis_payload"]["overall_summary"])
+        self.assertEqual(len(response.data["analysis_payload"]["priority_actions"]), 3)
+        self.assertEqual(response.data["analysis_payload"]["status_counts"]["high"], 2)
+        self.assertEqual(response.data["analysis_payload"]["status_counts"]["normal"], 1)
         self.assertEqual(len(response.data["biomarkers"]), 3)
+        # Abnormal / highest-severity marker should sort first
+        self.assertEqual(response.data["biomarkers"][0]["name"], "LDL Cholesterol")
+        self.assertEqual(response.data["biomarkers"][-1]["name"], "Hemoglobin")
         self.assertTrue(response.data["safety_review_required"])
         self.assertIn("doctor_mode", response.data["biomarkers"][0]["explanations"])
 

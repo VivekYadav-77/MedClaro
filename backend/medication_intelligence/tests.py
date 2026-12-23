@@ -26,7 +26,11 @@ def _sample_prescription_extraction() -> PrescriptionExtractionSchema:
     return PrescriptionExtractionSchema(
         prescribed_by="Dr. Rohan Deshmukh",
         prescription_date="2026-12-18",
-        summary="Antibiotic and symptomatic fever medication for acute URI.",
+        summary="This prescription treats an acute upper respiratory infection over 5 days.",
+        doctor_questions=[
+            "Should I avoid starting Amoxil given my recorded allergy?",
+            "How many days should I continue Cetirizine if symptoms clear early?",
+        ],
         safety_review_notes=["Confirm penicillin allergy before starting Amoxil."],
         medications=[
             ExtractedMedicationSchema(
@@ -43,8 +47,11 @@ def _sample_prescription_extraction() -> PrescriptionExtractionSchema:
                 schedule=ExtractedScheduleSchema(
                     dosage="1 capsule",
                     frequency="Twice daily for 5 days",
+                    duration="5 days",
+                    food_relation="with_food",
                     timing=["morning", "night"],
                     instructions="Complete the prescribed course unless advised otherwise.",
+                    missed_dose_note="Take when remembered; never double the next dose.",
                 ),
             ),
             ExtractedMedicationSchema(
@@ -61,6 +68,8 @@ def _sample_prescription_extraction() -> PrescriptionExtractionSchema:
                 schedule=ExtractedScheduleSchema(
                     dosage="1 tablet",
                     frequency="As needed (max 3/day)",
+                    duration="3 days",
+                    food_relation="after_food",
                     timing=["as_needed"],
                     instructions="Take after food.",
                 ),
@@ -112,8 +121,28 @@ class PrescriptionAnalysisApiTests(APITestCase):
         self.assertEqual(response.data["model_name"], "gemini-3.1-flash-lite")
         self.assertEqual(response.data["prescribed_by"], "Dr. Rohan Deshmukh")
         self.assertEqual(response.data["analysis_payload"]["source"], "gemini_live")
+        self.assertIn("morning", response.data["analysis_payload"]["daily_schedule"])
+        self.assertEqual(len(response.data["analysis_payload"]["daily_schedule"]["morning"]), 1)
+        self.assertEqual(len(response.data["analysis_payload"]["daily_schedule"]["as_needed"]), 1)
+        self.assertTrue(response.data["analysis_payload"]["doctor_questions"])
+        # Benign "Usually non-drowsy" driving note for Crocin should NOT spam top warning list
+        self.assertFalse(
+            MedicationWarning.objects.filter(
+                analysis__owner=self.user,
+                medication__brand_name="Crocin",
+                warning_type=MedicationWarning.WarningType.DRIVING,
+            ).exists()
+        )
         self.assertEqual(len(response.data["medications"]), 2)
         self.assertTrue(response.data["medications"][0]["schedules"])
+        self.assertEqual(
+            response.data["medications"][0]["schedules"][0]["notification_plan"]["food_relation_label"],
+            "With food",
+        )
+        self.assertEqual(
+            response.data["medications"][0]["schedules"][0]["notification_plan"]["duration"],
+            "5 days",
+        )
         self.assertGreaterEqual(len(response.data["medication_warnings"]), 1)
 
         analysis = PrescriptionAnalysis.objects.get(owner=self.user)

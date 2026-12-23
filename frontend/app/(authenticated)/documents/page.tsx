@@ -343,7 +343,7 @@ export default function DocumentsPage() {
                       onAnalyze={() =>
                         document.document_type === "lab_report"
                           ? router.push(`/reports?document=${document.id}`)
-                          : router.push("/prescriptions")
+                          : router.push(`/prescriptions?document=${document.id}`)
                       }
                       onDownload={() => downloadDocument(document)}
                       onOpen={() => setSelectedId(document.id)}
@@ -364,7 +364,7 @@ export default function DocumentsPage() {
           if (!selectedDocument) return;
           selectedDocument.document_type === "lab_report"
             ? router.push(`/reports?document=${selectedDocument.id}`)
-            : router.push("/prescriptions");
+            : router.push(`/prescriptions?document=${selectedDocument.id}`);
         }}
         onDelete={() => selectedDocument && deleteDocument(selectedDocument)}
         onDownload={() => selectedDocument && downloadDocument(selectedDocument)}

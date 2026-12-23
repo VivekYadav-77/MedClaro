@@ -226,11 +226,11 @@ export function Tabs({
   label?: string;
 }) {
   return (
-    <div className="flex gap-1 rounded-md border border-claro-border bg-claro-muted p-1" role="tablist" aria-label={label}>
+    <div className="flex flex-wrap gap-1 rounded-md border border-claro-border bg-claro-muted p-1" role="tablist" aria-label={label}>
       {tabs.map((tab) => (
         <button
           className={cn(
-            "min-h-10 rounded-md px-3 text-sm font-semibold transition",
+            "min-h-9 rounded-md px-3 text-sm font-semibold transition",
             value === tab.value ? "bg-white text-claro-blue shadow-shell" : "text-slate-600 hover:bg-white"
           )}
           key={tab.value}
