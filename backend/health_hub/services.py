@@ -1,5 +1,10 @@
+import json
+import logging
+
 from django.db.models import Count
 from django.utils import timezone
+from google import genai
+from google.genai import types
 
 from ai_services.gemini_config import GEMINI_MODULES
 from daily_health.models import JournalEntry, SymptomLog
@@ -16,7 +21,16 @@ from report_analysis.models import ReportAnalysis
 from .models import AssistantConversation, AssistantMessage
 
 
-PROMPT_VERSION = "health-assistant-v1"
+logger = logging.getLogger(__name__)
+PROMPT_VERSION = "health-assistant-v2-gemini"
+ASSISTANT_SYSTEM_INSTRUCTION = (
+    "You are MedClaro's calm, empathetic personal health assistant. "
+    "Answer questions using the user's provided health memory context (profile, allergies, "
+    "known conditions, reports, trends, medicines, warnings, symptoms, and journal). "
+    "Never diagnose a disease, prescribe or change medication doses, or replace a doctor. "
+    "Keep answers clear, structured, friendly, and concise (under 220 words unless asked for detail). "
+    "Always end with brief practical next steps or questions for a clinician when relevant."
+)
 SENSITIVE_TERMS = {
     "diagnose",
     "diagnosis",
@@ -53,8 +67,8 @@ def build_dashboard(owner) -> dict:
         "timeline": timeline,
         "family_updates": [],
         "empty_states": {
-            "family_updates": "Family Care Circle arrives in Phase 09.",
-            "symptoms": "Symptoms and journal context arrive in Phase 08.",
+            "family_updates": "Share access with family members in Family Care to see updates here.",
+            "symptoms": "Log daily symptoms or journal notes in Daily Health to include them here.",
         },
     }
 
@@ -169,7 +183,7 @@ def create_assistant_turn(owner, message: str, conversation_id: int | None = Non
         content=message,
     )
     safety_flags = _safety_flags(message)
-    response = _mock_response(message, context, safety_flags)
+    response = _generate_assistant_response(message, context, safety_flags, conversation)
     AssistantMessage.objects.create(
         conversation=conversation,
         role=AssistantMessage.Role.ASSISTANT,
@@ -207,7 +221,76 @@ def _conversation_for(owner, conversation_id: int | None, context: dict) -> Assi
     )
 
 
-def _mock_response(message: str, context: dict, safety_flags: list[str]) -> str:
+def _generate_assistant_response(
+    message: str,
+    context: dict,
+    safety_flags: list[str],
+    conversation: AssistantConversation,
+) -> str:
+    config = GEMINI_MODULES["health_assistant"]
+    if not config.api_key:
+        return _context_fallback_response(context, safety_flags)
+
+    history_lines = []
+    for past in conversation.messages.order_by("-created_at")[:6]:
+        if past.content == message and past.role == AssistantMessage.Role.USER:
+            continue
+        history_lines.append(f"{past.role.upper()}: {past.content}")
+    history_lines.reverse()
+
+    safe_context = {
+        "profile": context.get("profile") if (context.get("profile") or {}).get("privacy_consent") else {"note": "Profile consent not enabled"},
+        "allergies": context.get("allergies", []),
+        "known_conditions": context.get("known_conditions", []),
+        "family_history": context.get("family_history", []),
+        "recent_reports": context.get("recent_reports", []),
+        "biomarker_trends": context.get("biomarker_trends", []),
+        "current_medicines": context.get("current_medicines", []),
+        "prescription_warnings": context.get("prescription_warnings", []),
+        "recent_symptoms": (context.get("symptoms_and_journal") or {}).get("recent_symptoms", []),
+        "recent_journal": (context.get("symptoms_and_journal") or {}).get("recent_journal", []),
+    }
+
+    prompt = (
+        "PATIENT HEALTH MEMORY CONTEXT (JSON):\n"
+        f"{json.dumps(safe_context, default=str)}\n\n"
+        + (f"RECENT CONVERSATION:\n" + "\n".join(history_lines) + "\n\n" if history_lines else "")
+        + f"USER QUESTION:\n{message}\n\n"
+        + (
+            "SAFETY ALERT: This question contains potentially urgent or sensitive terms "
+            f"({', '.join(safety_flags)}). Strongly advise contacting a qualified clinician "
+            "or local emergency service right away, and do NOT attempt to diagnose.\n"
+            if safety_flags
+            else ""
+        )
+        + "Reply warmly in plain English grounded directly in the patient's actual data above."
+    )
+
+    try:
+        client = genai.Client(api_key=config.api_key)
+        res = client.models.generate_content(
+            model=config.model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=ASSISTANT_SYSTEM_INSTRUCTION,
+                temperature=0.25,
+            ),
+        )
+        text = (getattr(res, "text", None) or "").strip()
+        if text:
+            if safety_flags and "qualified clinician" not in text.lower():
+                text += (
+                    "\n\nBecause your question may be urgent or sensitive, please contact a "
+                    "qualified clinician or local emergency service for immediate guidance."
+                )
+            return text
+    except Exception:
+        logger.exception("Gemini health assistant call failed for conversation_id=%s", conversation.id)
+
+    return _context_fallback_response(context, safety_flags)
+
+
+def _context_fallback_response(context: dict, safety_flags: list[str]) -> str:
     report_count = len(context["recent_reports"])
     medicine_count = len(context["current_medicines"])
     trend_count = len(context["biomarker_trends"])
@@ -295,7 +378,10 @@ def _profile_relation(profile, relation: str, fields: list[str]) -> list[dict]:
 
 def _latest_report(owner) -> dict:
     report = (
-        ReportAnalysis.objects.filter(owner=owner)
+        ReportAnalysis.objects.filter(
+            owner=owner,
+            status=ReportAnalysis.ProcessingStatus.COMPLETED,
+        )
         .select_related("document")
         .order_by("-created_at")
         .first()
@@ -304,6 +390,7 @@ def _latest_report(owner) -> dict:
         return {}
     return {
         "id": report.id,
+        "document_id": report.document_id,
         "document_title": report.document.title,
         "health_score": report.health_score,
         "health_status": report.health_status,
@@ -314,7 +401,10 @@ def _latest_report(owner) -> dict:
 
 def _latest_prescription(owner) -> dict:
     prescription = (
-        PrescriptionAnalysis.objects.filter(owner=owner)
+        PrescriptionAnalysis.objects.filter(
+            owner=owner,
+            status=PrescriptionAnalysis.ProcessingStatus.COMPLETED,
+        )
         .select_related("document")
         .annotate(medication_count=Count("medications"))
         .order_by("-created_at")
@@ -324,6 +414,7 @@ def _latest_prescription(owner) -> dict:
         return {}
     return {
         "id": prescription.id,
+        "document_id": prescription.document_id,
         "document_title": prescription.document.title,
         "medication_count": prescription.medication_count,
         "warning_count": prescription.medication_warnings.count(),
@@ -386,8 +477,9 @@ def _recent_timeline(owner) -> list[dict]:
             "summary": event.summary,
             "event_date": event.event_date,
             "tags": event.tags[:6],
+            "metadata": event.metadata or {},
         }
-        for event in TimelineEvent.objects.filter(owner=owner).order_by("-event_date", "-created_at")[:8]
+        for event in TimelineEvent.objects.filter(owner=owner).order_by("-event_date", "-created_at")[:6]
     ]
 
 
