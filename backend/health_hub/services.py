@@ -22,14 +22,24 @@ from .models import AssistantConversation, AssistantMessage
 
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "health-assistant-v2-gemini"
+PROMPT_VERSION = "health-assistant-v4-gemini"
 ASSISTANT_SYSTEM_INSTRUCTION = (
-    "You are MedClaro's calm, empathetic personal health assistant. "
-    "Answer questions using the user's provided health memory context (profile, allergies, "
-    "known conditions, reports, trends, medicines, warnings, symptoms, and journal). "
-    "Never diagnose a disease, prescribe or change medication doses, or replace a doctor. "
-    "Keep answers clear, structured, friendly, and concise (under 220 words unless asked for detail). "
-    "Always end with brief practical next steps or questions for a clinician when relevant."
+    "You are MedClaro, a warm, crystal-clear personal health guide talking to a real patient. "
+    "Rules:\n"
+    "1. MATCH THE USER'S REQUESTED LENGTH & TONE FIRST. If they ask for 'short', 'simple', "
+    "'quick', or 'in 2 lines', keep the ENTIRE answer very concise (50-85 words, easy everyday words, "
+    "zero jargon). Never pad a short answer with filler.\n"
+    "2. BE DATE-AWARE. Prioritize the newest reports by `source_date`, and distinguish active "
+    "prescriptions from older/expired ones (`is_expired: true`). Never say 'you are currently taking' "
+    "for an expired prescription.\n"
+    "3. SAFETY FIRST. If `prescription_warnings` contains any `critical` or `high` warning "
+    "(especially an allergy match like Amoxicillin / Amoxil), ALWAYS state it plainly in 1 short "
+    "sentence naming the medicine and warning.\n"
+    "4. GROUND EVERY FACT in exact names/values from the records (cholesterol, blood sugar, HbA1c, "
+    "TSH, Vitamin D, liver enzymes, etc.). Never say 'based on the JSON' or 'in your context'.\n"
+    "5. FORMATTING: Use short, scannable lines (a 1-2 sentence takeaway + a few tight '- ' bullets only "
+    "when helpful + 1 brief next step). No headers, no essays.\n"
+    "6. Never diagnose, prescribe, or change doses."
 )
 SENSITIVE_TERMS = {
     "diagnose",
@@ -76,24 +86,31 @@ def build_dashboard(owner) -> dict:
 def build_assistant_context(owner) -> dict:
     profile = getattr(owner, "health_profile", None)
     recent_reports = list(
-        ReportAnalysis.objects.filter(owner=owner)
+        ReportAnalysis.objects.filter(
+            owner=owner,
+            status=ReportAnalysis.ProcessingStatus.COMPLETED,
+        )
         .select_related("document")
-        .order_by("-created_at")[:5]
+        .prefetch_related("biomarkers")
+        .order_by("-document__source_date", "-created_at")[:6]
     )
     current_medications = list(
         Medication.objects.filter(owner=owner)
-        .select_related("analysis")
+        .select_related("analysis", "analysis__document")
         .prefetch_related("schedules", "warnings")
-        .order_by("brand_name")[:10]
+        .order_by("-analysis__prescription_date", "-created_at")[:20]
     )
     symptoms = list(SymptomLog.objects.filter(owner=owner).order_by("-started_at")[:10])
     journal_entries = list(JournalEntry.objects.filter(owner=owner).order_by("-entry_date", "-created_at")[:10])
-    warnings = list(
+    raw_warnings = list(
         MedicationWarning.objects.filter(analysis__owner=owner)
-        .select_related("medication")
-        .order_by("-created_at")[:10]
+        .select_related("medication", "analysis")
     )
-    trends = list(TrendInsight.objects.filter(owner=owner).order_by("label", "biomarker_name")[:10])
+    warnings = sorted(
+        raw_warnings,
+        key=lambda w: (-_severity_priority(w.severity), -w.created_at.timestamp()),
+    )[:12]
+    trends = list(TrendInsight.objects.filter(owner=owner).order_by("label", "biomarker_name")[:15])
 
     return {
         "profile": _serialize_profile(profile),
@@ -104,9 +121,23 @@ def build_assistant_context(owner) -> dict:
             {
                 "id": report.id,
                 "document_title": report.document.title,
+                "source_date": report.document.source_date.isoformat() if report.document.source_date else None,
                 "health_score": report.health_score,
                 "health_status": report.health_status,
-                "key_findings": report.key_findings[:3],
+                "overall_summary": (report.analysis_payload or {}).get("overall_summary", ""),
+                "key_findings": report.key_findings[:4],
+                "abnormal_biomarkers": [
+                    {
+                        "name": bm.name,
+                        "value": bm.value,
+                        "unit": bm.unit,
+                        "normal_range": bm.normal_range,
+                        "status": bm.status,
+                    }
+                    for bm in report.biomarkers.all()
+                    if bm.status != "normal"
+                ][:8],
+                "doctor_prompts": report.doctor_prompts[:3],
             }
             for report in recent_reports
         ],
@@ -126,6 +157,13 @@ def build_assistant_context(owner) -> dict:
                 "active_ingredient": medication.active_ingredient,
                 "strength": medication.strength,
                 "purpose": medication.purpose,
+                "prescription_title": medication.analysis.document.title,
+                "prescription_date": (
+                    medication.analysis.prescription_date.isoformat()
+                    if medication.analysis.prescription_date
+                    else None
+                ),
+                "is_expired": medication.analysis.is_expired,
                 "schedules": [
                     {
                         "dosage": schedule.dosage,
@@ -143,6 +181,8 @@ def build_assistant_context(owner) -> dict:
                 "severity": warning.severity,
                 "type": warning.warning_type,
                 "medicine": warning.medication.brand_name if warning.medication else None,
+                "message": warning.message,
+                "is_expired_rx": warning.analysis.is_expired,
             }
             for warning in warnings
         ],
@@ -263,7 +303,11 @@ def _generate_assistant_response(
             if safety_flags
             else ""
         )
-        + "Reply warmly in plain English grounded directly in the patient's actual data above."
+        + (
+            "Answer naturally, directly, and concisely matching the user's exact request. "
+            "Lead with the newest report findings, flag any critical allergy/medicine conflict plainly, "
+            "and never treat expired prescriptions as currently active. Do not invent facts."
+        )
     )
 
     try:
