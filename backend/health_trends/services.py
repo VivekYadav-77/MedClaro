@@ -86,7 +86,7 @@ def refresh_trend_insights(owner) -> list[TrendInsight]:
     for key, points in grouped.items():
         biomarker_name, biomarker_code, unit = key
         points.sort(key=lambda item: item.date)
-        label = _trend_label(points)
+        label = _trend_label(points, biomarker_name)
         first_value = points[0].value if points else None
         latest_value = points[-1].value if points else None
         delta = (
@@ -130,7 +130,10 @@ def refresh_trend_insights(owner) -> list[TrendInsight]:
 
 def get_report_history(owner) -> list[dict]:
     analyses = (
-        ReportAnalysis.objects.filter(owner=owner)
+        ReportAnalysis.objects.filter(
+            owner=owner,
+            status=ReportAnalysis.ProcessingStatus.COMPLETED,
+        )
         .select_related("document")
         .prefetch_related("biomarkers")
     )
@@ -191,7 +194,23 @@ def _parse_numeric_value(value: str) -> float | None:
     return float(match.group())
 
 
-def _trend_label(points: list[BiomarkerPoint]) -> str:
+HIGHER_IS_BETTER_TERMS = (
+    "hdl",
+    "hemoglobin",
+    "hgb",
+    "vitamin d",
+    "vitamin b12",
+    "b12",
+    "folate",
+    "ferritin",
+    "iron",
+    "egfr",
+    "albumin",
+    "rbc",
+)
+
+
+def _trend_label(points: list[BiomarkerPoint], biomarker_name: str = "") -> str:
     if len(points) < 2:
         return TrendInsight.TrendLabel.INSUFFICIENT_DATA
 
@@ -203,13 +222,23 @@ def _trend_label(points: list[BiomarkerPoint]) -> str:
     if not meaningful:
         return TrendInsight.TrendLabel.STABLE
 
+    first_status = (points[0].status or "").lower()
+    latest_status = (points[-1].status or "").lower()
+    if first_status != "normal" and latest_status == "normal":
+        return TrendInsight.TrendLabel.IMPROVING
+    if first_status == "normal" and latest_status in {"high", "low", "critical"}:
+        return TrendInsight.TrendLabel.WORSENING
+
     has_up = any(delta > 0 for delta in meaningful)
     has_down = any(delta < 0 for delta in meaningful)
     if has_up and has_down:
         return TrendInsight.TrendLabel.FLUCTUATING
-    if has_down:
-        return TrendInsight.TrendLabel.IMPROVING
-    return TrendInsight.TrendLabel.WORSENING
+
+    low_name = biomarker_name.lower()
+    higher_is_better = any(term in low_name for term in HIGHER_IS_BETTER_TERMS)
+    if higher_is_better:
+        return TrendInsight.TrendLabel.IMPROVING if has_up else TrendInsight.TrendLabel.WORSENING
+    return TrendInsight.TrendLabel.IMPROVING if has_down else TrendInsight.TrendLabel.WORSENING
 
 
 def _risk_awareness(label: str, biomarker_name: str, report_count: int) -> list[str]:
