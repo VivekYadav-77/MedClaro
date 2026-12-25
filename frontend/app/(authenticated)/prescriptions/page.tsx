@@ -1,48 +1,43 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
+  ArrowLeft,
   Car,
   CheckCircle2,
   ChevronDown,
   Clock,
-  FileText,
+  Eye,
   Moon,
+  MoreHorizontal,
   Pill,
   RefreshCw,
+  Search,
   ShieldAlert,
+  Sparkles,
   Stethoscope,
   Sun,
   Sunrise,
   Sunset,
+  Upload,
   Utensils,
   Wine
 } from "lucide-react";
 import {
   AnalysisProgressCard,
   CopyQuestionsButton,
-  QuickVaultUploadButton,
+  DocumentPreviewDrawer,
+  ReadAloudButton,
   formatLocalDate,
+  useStoredState,
   type UploadedVaultDoc
 } from "@/components/analysis-helpers";
-import {
-  FormField,
-  InlineValidation,
-  PageHeader,
-  SafetyNotice,
-  SectionHeader,
-  SegmentedControl,
-  StatusBadge,
-  SuccessLine
-} from "@/components/design-system";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
 import { ApiError, apiGet, apiJson, documentsApi } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
-
-type VaultDocument = UploadedVaultDoc;
 
 type MedicationWarning = {
   id: number;
@@ -103,7 +98,6 @@ type PrescriptionAnalysisPayload = {
   allergy_match_count?: number;
   doctor_questions?: string[];
   daily_schedule?: Record<string, DailyScheduleSlot[]>;
-  source?: string;
 };
 
 type PrescriptionAnalysis = {
@@ -128,52 +122,82 @@ type PrescriptionAnalysis = {
   medication_warnings: MedicationWarning[];
 };
 
+type ResultTab = "summary" | "schedule" | "medicines" | "questions";
+
 const RX_PROGRESS_STEPS = [
-  "Reading doctor details, date, and medication list",
-  "Checking doses, timing, interactions, and duplicates",
-  "Cross-checking against your profile allergies"
+  "Reading doctor details, date, and medicines",
+  "Building your daily schedule & safety checks",
+  "Checking against your saved allergies"
 ];
 
 const SCHEDULE_SLOTS = [
-  { key: "morning", label: "Morning", icon: Sunrise },
-  { key: "afternoon", label: "Afternoon", icon: Sun },
-  { key: "evening", label: "Evening", icon: Sunset },
-  { key: "night", label: "Night", icon: Moon },
-  { key: "as_needed", label: "As Needed", icon: Clock }
+  { key: "morning", label: "Morning", icon: Sunrise, tone: "text-amber-600 bg-amber-50 border-amber-200/70" },
+  { key: "afternoon", label: "Afternoon", icon: Sun, tone: "text-orange-600 bg-orange-50 border-orange-200/70" },
+  { key: "evening", label: "Evening", icon: Sunset, tone: "text-indigo-600 bg-indigo-50 border-indigo-200/70" },
+  { key: "night", label: "Night", icon: Moon, tone: "text-blue-700 bg-blue-50 border-blue-200/70" },
+  { key: "as_needed", label: "As Needed", icon: Clock, tone: "text-slate-600 bg-slate-50 border-slate-200/80" }
 ] as const;
-
-const inputClass =
-  "w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 outline-none transition focus:border-claro-blue focus:ring-2 focus:ring-blue-100";
 
 export default function PrescriptionsPage() {
   const router = useRouter();
   const { token, isReady, isSignedIn } = useSession();
-  const [documents, setDocuments] = useState<VaultDocument[]>([]);
-  const [documentId, setDocumentId] = useState("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [documents, setDocuments] = useState<UploadedVaultDoc[]>([]);
   const [analyses, setAnalyses] = useState<PrescriptionAnalysis[]>([]);
   const [allMedications, setAllMedications] = useState<Medication[]>([]);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [medicineScope, setMedicineScope] = useState<"selected" | "all">("selected");
+  // null = Library View ("All Prescriptions"), number = Focused Reading View
+  const [activeDocId, setActiveDocId] = useState<number | null>(null);
+  const [activeTab, setActiveTab] = useState<ResultTab>("summary");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [medicineScope, setMedicineScope] = useStoredState("medclaro:rx_scope", "selected");
   const [highlightedMedId, setHighlightedMedId] = useState<number | null>(null);
-  const [highlightResult, setHighlightResult] = useState(false);
-  const resultPaneRef = useRef<HTMLDivElement | null>(null);
-  const [status, setStatus] = useState<"idle" | "loading" | "analyzing" | "loaded" | "error">("loading");
-  const [message, setMessage] = useState("");
+  const [analyzingDocId, setAnalyzingDocId] = useState<number | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [isDraggingPage, setIsDraggingPage] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [successMsg, setSuccessMsg] = useState("");
+  const [loading, setLoading] = useState(true);
 
-  const selected = useMemo(
-    () => analyses.find((analysis) => analysis.id === selectedId) ?? analyses.find((a) => a.status === "completed") ?? analyses[0] ?? null,
-    [analyses, selectedId]
-  );
-
-  const prescriptionDocuments = useMemo(
-    () => documents.filter((document) => document.document_type === "prescription"),
+  const prescriptionDocs = useMemo(
+    () => documents.filter((d) => d.document_type === "prescription"),
     [documents]
   );
 
-  const existingAnalysisForDoc = useMemo(() => {
-    if (!documentId) return null;
-    return analyses.find((a) => a.document === Number(documentId) && a.status === "completed") ?? null;
-  }, [analyses, documentId]);
+  const latestAnalysisByDoc = useMemo(() => {
+    const map = new Map<number, PrescriptionAnalysis>();
+    for (const analysis of analyses) {
+      const existing = map.get(analysis.document);
+      if (!existing || (existing.status !== "completed" && analysis.status === "completed")) {
+        map.set(analysis.document, analysis);
+      }
+    }
+    return map;
+  }, [analyses]);
+
+  const filteredDocs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return prescriptionDocs;
+    return prescriptionDocs.filter((doc) => {
+      const a = latestAnalysisByDoc.get(doc.id);
+      return [doc.title, doc.original_filename ?? "", a?.prescribed_by ?? "", doc.source_date ?? ""]
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [prescriptionDocs, latestAnalysisByDoc, searchQuery]);
+
+  const activeDoc = useMemo(
+    () => (activeDocId !== null ? prescriptionDocs.find((d) => d.id === activeDocId) ?? null : null),
+    [prescriptionDocs, activeDocId]
+  );
+
+  const selected = useMemo(
+    () => (activeDocId !== null ? latestAnalysisByDoc.get(activeDocId) ?? null : null),
+    [activeDocId, latestAnalysisByDoc]
+  );
 
   const displayedMedications = useMemo(() => {
     if (medicineScope === "selected" && selected?.status === "completed") {
@@ -182,20 +206,20 @@ export default function PrescriptionsPage() {
     return allMedications;
   }, [allMedications, medicineScope, selected]);
 
-  // Prominent top alerts: critical, high, and moderate only (low/info stay calmly on medicine cards).
   const prominentWarnings = useMemo(() => {
-    const warnings = selected?.medication_warnings ?? [];
-    return warnings
+    if (!selected || selected.status !== "completed") return [];
+    return selected.medication_warnings
       .filter((w) => severityRank(w.severity) >= 3)
       .sort((a, b) => severityRank(b.severity) - severityRank(a.severity));
   }, [selected]);
+
+  const urgentWarning = prominentWarnings.find((w) => severityRank(w.severity) >= 4) ?? null;
 
   const dailySchedule = useMemo(() => {
     const raw = selected?.analysis_payload?.daily_schedule;
     if (raw && Object.values(raw).some((items) => items.length > 0)) {
       return raw;
     }
-    // Fallback grouping for older analyses created before v3
     const grouped: Record<string, DailyScheduleSlot[]> = {
       morning: [],
       afternoon: [],
@@ -203,7 +227,7 @@ export default function PrescriptionsPage() {
       night: [],
       as_needed: []
     };
-    for (const med of selected?.medications ?? []) {
+    for (const med of selected?.status === "completed" ? selected.medications : []) {
       const schedule = med.schedules[0];
       const slots = schedule?.timing?.length ? schedule.timing : ["morning"];
       for (const slot of slots) {
@@ -224,7 +248,7 @@ export default function PrescriptionsPage() {
   useEffect(() => {
     if (!isReady) return;
     if (!isSignedIn) {
-      setStatus("idle");
+      setLoading(false);
       return;
     }
     loadWorkspace();
@@ -232,69 +256,86 @@ export default function PrescriptionsPage() {
   }, [isReady, isSignedIn]);
 
   async function loadWorkspace() {
-    setStatus("loading");
-    setMessage("");
+    setLoading(true);
+    setErrorMsg("");
     try {
-      const [documentData, analysisData, medicationData] = await Promise.all([
-        documentsApi.list<VaultDocument[]>(token),
+      const [docs, list, meds] = await Promise.all([
+        documentsApi.list<UploadedVaultDoc[]>(token),
         apiGet<PrescriptionAnalysis[]>("/prescriptions/analyses/", token),
         apiGet<Medication[]>("/prescriptions/medications/", token)
       ]);
-      const queryDocumentId =
+      setDocuments(docs);
+      setAnalyses(list);
+      setAllMedications(meds);
+
+      const queryDoc =
         typeof window === "undefined"
           ? ""
           : new URLSearchParams(window.location.search).get("document") ?? "";
-
-      setDocuments(documentData);
-      setAnalyses(analysisData);
-      setAllMedications(medicationData);
-
-      const matchingAnalysis = queryDocumentId
-        ? analysisData.find((a) => a.document === Number(queryDocumentId) && a.status === "completed")
-        : null;
-      const initialSelected =
-        matchingAnalysis ?? analysisData.find((a) => a.status === "completed") ?? analysisData[0] ?? null;
-
-      setSelectedId(initialSelected?.id ?? null);
-      setDocumentId(
-        (current) =>
-          queryDocumentId ||
-          current ||
-          documentData.find((item) => item.document_type === "prescription")?.id.toString() ||
-          ""
-      );
-      setStatus("loaded");
+      if (queryDoc && docs.some((d) => d.id === Number(queryDoc) && d.document_type === "prescription")) {
+        setActiveDocId(Number(queryDoc));
+      }
     } catch {
-      setStatus("error");
-      setMessage("Could not load prescription workspace. Check your session and try again.");
+      setErrorMsg("Could not load your prescriptions. Please refresh and try again.");
+    } finally {
+      setLoading(false);
     }
   }
 
-  async function runAnalysis(event?: FormEvent<HTMLFormElement>, overrideDocId?: string) {
-    event?.preventDefault();
-    const targetDocId = overrideDocId ?? documentId;
-    if (!targetDocId) {
-      setStatus("error");
-      setMessage("Choose or upload a prescription first.");
-      return;
+  function openPrescription(docId: number) {
+    setActiveDocId(docId);
+    setActiveTab("summary");
+    setMoreMenuOpen(false);
+    setErrorMsg("");
+    setSuccessMsg("");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function handleFileUpload(file: File | undefined | null) {
+    if (!file || uploading || analyzingDocId !== null) return;
+    const cleanTitle = file.name.replace(/\.[^/.]+$/, "").replaceAll("_", " ").replaceAll("-", " ").trim();
+    const form = new FormData();
+    form.append("title", cleanTitle || file.name);
+    form.append("document_type", "prescription");
+    form.append("file", file);
+
+    setUploading(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+    try {
+      const uploaded = await documentsApi.upload<UploadedVaultDoc>(form, token);
+      setDocuments((curr) => [uploaded, ...curr.filter((d) => d.id !== uploaded.id)]);
+      setActiveDocId(uploaded.id);
+      setUploading(false);
+      await runAnalysis(uploaded.id);
+    } catch {
+      setUploading(false);
+      setErrorMsg("Upload failed. Please use a PDF, image (PNG/JPG/WEBP), or DOCX under 20 MB.");
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
-    setStatus("analyzing");
-    setMessage("");
+  }
+
+  async function runAnalysis(targetDocId: number) {
+    setActiveDocId(targetDocId);
+    setAnalyzingDocId(targetDocId);
+    setMoreMenuOpen(false);
+    setErrorMsg("");
+    setSuccessMsg("");
+
     try {
       const analysis = await apiJson<PrescriptionAnalysis>("/prescriptions/analyses/", {
         method: "POST",
         token,
-        body: { document_id: Number(targetDocId) }
+        body: { document_id: targetDocId }
       });
-      const freshMedications = await apiGet<Medication[]>("/prescriptions/medications/", token);
-      setSelectedId(analysis.id);
+      const freshMeds = await apiGet<Medication[]>("/prescriptions/medications/", token);
+      setAnalyses((curr) => [analysis, ...curr.filter((a) => a.id !== analysis.id)]);
+      setAllMedications(freshMeds);
       setMedicineScope("selected");
-      setAnalyses((current) => [analysis, ...current.filter((item) => item.id !== analysis.id)]);
-      setAllMedications(freshMedications);
-      setStatus("loaded");
-      setMessage("Prescription analyzed successfully.");
+      setActiveTab("summary");
+      setSuccessMsg("Prescription ready! Review your schedule and allergy check below.");
     } catch (error) {
-      setStatus("error");
       const detail =
         error instanceof ApiError &&
         error.details &&
@@ -303,613 +344,802 @@ export default function PrescriptionsPage() {
         typeof (error.details as { detail?: unknown }).detail === "string"
           ? (error.details as { detail: string }).detail
           : null;
-      setMessage(detail || "Analysis failed. Confirm this is a readable prescription PDF or image and try again.");
+      setErrorMsg(detail || "We could not read this prescription. Try a clearer PDF or photo.");
+    } finally {
+      setAnalyzingDocId(null);
     }
-  }
-
-  function openAnalysisResult(analysis: PrescriptionAnalysis) {
-    setSelectedId(analysis.id);
-    setMedicineScope("selected");
-    setHighlightResult(true);
-    window.setTimeout(() => {
-      if (resultPaneRef.current) {
-        resultPaneRef.current.scrollTo({ top: 0, behavior: "smooth" });
-        resultPaneRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
-    }, 30);
-    window.setTimeout(() => setHighlightResult(false), 1400);
   }
 
   function jumpToMedication(medId: number | null) {
     if (!medId) return;
     setMedicineScope("selected");
+    setActiveTab("medicines");
     setHighlightedMedId(medId);
     window.setTimeout(() => {
       document.getElementById(`med-card-${medId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 60);
-    window.setTimeout(() => setHighlightedMedId(null), 2600);
+    }, 80);
+    window.setTimeout(() => setHighlightedMedId(null), 2400);
   }
 
-  if (!isReady || status === "loading") {
+  if (!isReady || loading) {
     return (
-      <main className="min-h-screen bg-claro-background p-6">
-        <LoadingState title="Loading prescription workspace" />
-      </main>
+      <div className="p-6">
+        <LoadingState title="Loading your prescriptions" />
+      </div>
     );
   }
 
   if (!isSignedIn) {
     return (
-      <main className="min-h-screen bg-claro-background p-6">
+      <div className="p-6">
         <UnauthorizedState
           action={
-            <button className="min-h-11 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white" type="button" onClick={() => router.push("/signin")}>
+            <button
+              className="min-h-11 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white"
+              type="button"
+              onClick={() => router.push("/signin")}
+            >
               Sign in
             </button>
           }
         />
-      </main>
+      </div>
     );
   }
 
+  const hiddenFileInput = (
+    <input
+      ref={fileInputRef}
+      className="sr-only"
+      type="file"
+      accept=".pdf,.png,.jpg,.jpeg,.webp,.docx"
+      onChange={(event) => handleFileUpload(event.target.files?.[0])}
+    />
+  );
+
+  // ---------- VIEW A: CALM LIBRARY VIEW ("All Prescriptions") ----------
+  if (!activeDoc) {
+    return (
+      <div
+        className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8"
+        onDragOver={(e) => {
+          e.preventDefault();
+          setIsDraggingPage(true);
+        }}
+        onDragLeave={() => setIsDraggingPage(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDraggingPage(false);
+          handleFileUpload(e.dataTransfer.files?.[0]);
+        }}
+      >
+        {hiddenFileInput}
+
+        {isDraggingPage ? (
+          <div className="fixed inset-0 z-50 grid place-items-center bg-blue-950/30 backdrop-blur-sm">
+            <div className="rounded-3xl border-2 border-dashed border-claro-blue bg-white px-12 py-10 text-center shadow-2xl">
+              <Upload className="mx-auto h-10 w-10 text-claro-blue" aria-hidden />
+              <p className="mt-3 text-lg font-semibold text-claro-ink">Drop your prescription to analyze</p>
+              <p className="mt-1 text-sm text-slate-500">PDF, image, or DOCX</p>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <p className="text-sm font-medium text-claro-mint">Medicines &amp; Prescriptions</p>
+            <h1 className="mt-1 text-3xl font-semibold tracking-tight text-claro-ink">
+              Know what to take &amp; when
+            </h1>
+            <p className="mt-2 max-w-xl text-base text-slate-600">
+              Select a prescription or upload a new one for a simple daily schedule and allergy check.
+            </p>
+          </div>
+          <button
+            className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+            type="button"
+            disabled={uploading || analyzingDocId !== null}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Upload className="h-4 w-4" aria-hidden />
+            {uploading ? "Uploading..." : "Upload prescription"}
+          </button>
+        </div>
+
+        {errorMsg ? (
+          <div className="mt-5 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+            {errorMsg}
+          </div>
+        ) : null}
+
+        {prescriptionDocs.length > 2 ? (
+          <div className="mt-6">
+            <label className="relative block max-w-sm">
+              <span className="sr-only">Search prescriptions</span>
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
+              <input
+                className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
+                placeholder="Find by title or doctor..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </label>
+          </div>
+        ) : null}
+
+        {prescriptionDocs.length === 0 ? (
+          <div
+            className="mt-8 cursor-pointer rounded-3xl border-2 border-dashed border-slate-300 bg-white px-6 py-16 text-center transition hover:border-claro-blue hover:bg-blue-50/30"
+            role="button"
+            tabIndex={0}
+            onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+          >
+            <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-blue-50 text-claro-blue">
+              <Pill className="h-7 w-7" aria-hidden />
+            </span>
+            <h2 className="mt-4 text-xl font-semibold text-claro-ink">Upload your first prescription</h2>
+            <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-slate-600">
+              Drop a PDF or photo right here. We&apos;ll organize your morning-to-night schedule and automatically flag allergy matches.
+            </p>
+            <span className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white">
+              <Upload className="h-4 w-4" aria-hidden />
+              Choose PDF or photo
+            </span>
+          </div>
+        ) : (
+          <div className="mt-7 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {filteredDocs.map((doc) => {
+              const a = latestAnalysisByDoc.get(doc.id);
+              const isDone = a?.status === "completed";
+              const isFailed = a?.status === "failed";
+              const hasUrgent = Boolean(a?.medication_warnings.some((w) => severityRank(w.severity) >= 4));
+
+              return (
+                <button
+                  key={doc.id}
+                  type="button"
+                  onClick={() => openPrescription(doc.id)}
+                  className="group flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-md"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold",
+                          hasUrgent
+                            ? "bg-red-50 text-red-700"
+                            : isDone && a.is_expired
+                              ? "bg-amber-50 text-amber-800"
+                              : isDone
+                                ? "bg-emerald-50 text-emerald-700"
+                                : isFailed
+                                  ? "bg-rose-50 text-rose-700"
+                                  : "bg-slate-100 text-slate-600"
+                        )}
+                      >
+                        {hasUrgent
+                          ? "Safety alert"
+                          : isDone && a.is_expired
+                            ? "Older (>30 days)"
+                            : isDone
+                              ? "Active"
+                              : isFailed
+                                ? "Needs retry"
+                                : "Ready to analyze"}
+                      </span>
+
+                      <span className="grid h-10 w-10 place-items-center rounded-xl bg-blue-50 text-claro-blue">
+                        <Pill className="h-5 w-5" aria-hidden />
+                      </span>
+                    </div>
+
+                    <h2 className="mt-4 line-clamp-2 text-base font-semibold leading-snug text-claro-ink group-hover:text-claro-blue">
+                      {doc.title}
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {isDone && a.prescribed_by ? `${a.prescribed_by} · ` : ""}
+                      {isDone && a.prescription_date
+                        ? formatLocalDate(a.prescription_date)
+                        : doc.source_date
+                          ? formatLocalDate(doc.source_date)
+                          : formatLocalDate(doc.created_at)}
+                    </p>
+                  </div>
+
+                  <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs">
+                    <span className="text-slate-600">
+                      {isDone
+                        ? `${a.medications.length} medicine${a.medications.length === 1 ? "" : "s"}`
+                        : isFailed
+                          ? "Tap to retry"
+                          : "Tap to analyze"}
+                    </span>
+                    <span className="font-semibold text-claro-blue">
+                      {isDone ? "Open →" : "Analyze →"}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <p className="mt-8 text-center text-xs text-slate-500">
+          Always confirm doses, allergies, and substitutions with your doctor or pharmacist.
+        </p>
+      </div>
+    );
+  }
+
+  // ---------- VIEW B: SPACIOUS FOCUSED READING VIEW ----------
+  const isAnalyzingThis = analyzingDocId === activeDoc.id;
+  const isCompleted = selected?.status === "completed";
   const hasCriticalAlert = prominentWarnings.some((w) => severityRank(w.severity) >= 5);
-  const doctorQuestions = selected?.analysis_payload?.doctor_questions ?? [];
-  const allergySummary = selected?.analysis_payload?.allergy_check_summary;
+  const doctorQuestions = isCompleted ? selected.analysis_payload?.doctor_questions ?? [] : [];
+  const allergySummary = isCompleted ? selected.analysis_payload?.allergy_check_summary : "";
+  const listenText = isCompleted
+    ? `${selected.document_title}, prescribed by ${selected.prescribed_by || "your doctor"}. ${selected.summary}. ${
+        allergySummary || ""
+      } ${urgentWarning ? `Important alert: ${urgentWarning.title}. ${urgentWarning.message}` : ""}`
+    : "";
 
   return (
-    <main className="min-h-screen bg-claro-background">
-      <PageHeader
-        eyebrow="Prescription Intelligence"
-        title="Clear Medicine Schedules & Safety Checks"
-        description="Upload a prescription or pick one from your vault to see what each medicine does, when to take it, and whether anything clashes with your allergies."
-        actions={
-          <button className="inline-flex min-h-11 items-center gap-2 rounded-md border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50" type="button" onClick={loadWorkspace}>
-            <RefreshCw className="h-4 w-4" aria-hidden />
-            Refresh
-          </button>
-        }
-        notice={
-          <SafetyNotice
-            title={hasCriticalAlert ? "Urgent allergy or safety check recommended" : "Pharmacist review encouraged"}
-            tone={hasCriticalAlert ? "risk" : "info"}
+    <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6 lg:py-8">
+      {hiddenFileInput}
+
+      {/* Calm Navigation & Action Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          className="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-2 text-sm font-semibold text-slate-600 transition hover:bg-white hover:text-claro-ink"
+          type="button"
+          onClick={() => {
+            setActiveDocId(null);
+            setMoreMenuOpen(false);
+            setErrorMsg("");
+            setSuccessMsg("");
+          }}
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden />
+          All prescriptions
+        </button>
+
+        <div className="flex items-center gap-2">
+          {isCompleted ? <ReadAloudButton text={listenText} label="Listen" /> : null}
+          <button
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
+            type="button"
+            onClick={() => setPreviewOpen(true)}
           >
-            Medication guidance is educational. Always confirm dosage, interactions, and stopping or switching medicines with your doctor or pharmacist.
-          </SafetyNotice>
-        }
-      />
-
-      <div className="mx-auto grid max-w-6xl gap-6 px-6 py-8 lg:grid-cols-[340px_minmax(0,1fr)] lg:items-start lg:px-8">
-        <aside className="space-y-5 lg:sticky lg:top-6">
-          <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={runAnalysis}>
-            <SectionHeader
-              icon={FileText}
-              title="Analyze a Prescription"
-              description="Upload a new prescription directly or choose one from your vault."
-            />
-            <div className="mt-4 space-y-3">
-              <QuickVaultUploadButton
-                documentType="prescription"
-                label="Upload new prescription (PDF / image)"
-                token={token}
-                disabled={status === "analyzing"}
-                onUploaded={(uploaded) => {
-                  setDocuments((current) => [uploaded, ...current.filter((item) => item.id !== uploaded.id)]);
-                  setDocumentId(String(uploaded.id));
-                  setStatus("loaded");
-                  setMessage(`Uploaded "${uploaded.title}". Click Analyze prescription to extract medicines.`);
-                }}
-                onError={(err) => {
-                  setStatus("error");
-                  setMessage(err);
-                }}
-              />
-
-              <div className="pt-1">
-                <FormField label="Or choose from Medical Vault">
-                  <select className={inputClass} value={documentId} onChange={(event) => setDocumentId(event.target.value)}>
-                    <option value="">Select prescription</option>
-                    {prescriptionDocuments.map((document) => (
-                      <option key={document.id} value={document.id}>
-                        {document.title}
-                      </option>
-                    ))}
-                  </select>
-                </FormField>
+            <Eye className="h-3.5 w-3.5" aria-hidden />
+            Original PDF
+          </button>
+          <div className="relative">
+            <button
+              className="grid h-9 w-9 place-items-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-sm hover:bg-slate-50"
+              type="button"
+              aria-label="More options"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+            >
+              <MoreHorizontal className="h-4 w-4" aria-hidden />
+            </button>
+            {moreMenuOpen ? (
+              <div className="absolute right-0 top-11 z-30 w-44 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg">
+                <button
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  type="button"
+                  disabled={analyzingDocId !== null}
+                  onClick={() => runAnalysis(activeDoc.id)}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+                  Re-analyze
+                </button>
+                <button
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden />
+                  Upload another
+                </button>
               </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
 
-              {existingAnalysisForDoc ? (
-                <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                  <span className="inline-flex items-center gap-1.5 font-medium">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-claro-mint" aria-hidden />
-                    {selected?.id === existingAnalysisForDoc.id ? "Currently viewing" : "Already analyzed"}
-                  </span>
-                  <button
-                    className="rounded px-2 py-1 font-semibold text-emerald-900 underline transition hover:bg-emerald-100"
-                    type="button"
-                    onClick={() => openAnalysisResult(existingAnalysisForDoc)}
-                  >
-                    View result
-                  </button>
-                </div>
-              ) : null}
+      {errorMsg ? (
+        <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          {errorMsg}
+        </div>
+      ) : null}
+      {successMsg ? (
+        <div className="mt-4 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
+          {successMsg}
+        </div>
+      ) : null}
 
+      {isAnalyzingThis ? (
+        <div className="mt-6 rounded-3xl border border-slate-200 bg-white p-8 shadow-sm">
+          <h1 className="mb-5 text-2xl font-semibold text-claro-ink">{activeDoc.title}</h1>
+          <AnalysisProgressCard steps={RX_PROGRESS_STEPS} title="Checking your medicines & allergies..." />
+        </div>
+      ) : !selected ? (
+        <div className="mt-6 rounded-3xl border border-slate-200 bg-white px-6 py-14 text-center shadow-sm">
+          <span className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-blue-50 text-claro-blue">
+            <Pill className="h-7 w-7" aria-hidden />
+          </span>
+          <h1 className="mt-4 text-2xl font-semibold text-claro-ink">{activeDoc.title}</h1>
+          <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-slate-600">
+            Ready to extract your medicines, build a simple daily schedule, and check against your allergies.
+          </p>
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            <button
+              className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-claro-blue px-6 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              type="button"
+              disabled={analyzingDocId !== null}
+              onClick={() => runAnalysis(activeDoc.id)}
+            >
+              <Sparkles className="h-4 w-4" aria-hidden />
+              Analyze this prescription
+            </button>
+            <button
+              className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+            >
+              <Eye className="h-4 w-4" aria-hidden />
+              Preview PDF
+            </button>
+          </div>
+        </div>
+      ) : selected.status === "failed" ? (
+        <div className="mt-6 rounded-3xl border border-rose-200 bg-white p-8 shadow-sm">
+          <div className="flex items-start gap-4">
+            <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-rose-50 text-claro-critical">
+              <ShieldAlert className="h-6 w-6" aria-hidden />
+            </span>
+            <div>
+              <h1 className="text-xl font-semibold text-claro-ink">We couldn&apos;t read this prescription</h1>
+              <p className="mt-1.5 text-sm leading-6 text-slate-600">
+                {selected.failure_reason || "Something went wrong while analyzing this file."}
+              </p>
               <button
-                className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-70"
-                type="submit"
-                disabled={status === "analyzing" || !documentId}
-              >
-                <Pill className="h-4 w-4" aria-hidden />
-                {status === "analyzing"
-                  ? "Analyzing..."
-                  : existingAnalysisForDoc
-                    ? "Re-analyze prescription"
-                    : "Analyze prescription"}
-              </button>
-
-              {status === "analyzing" ? (
-                <AnalysisProgressCard steps={RX_PROGRESS_STEPS} title="Checking your prescription..." />
-              ) : null}
-              {status === "error" ? <InlineValidation>{message}</InlineValidation> : null}
-              {message && status === "loaded" ? <SuccessLine>{message}</SuccessLine> : null}
-            </div>
-          </form>
-
-          <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-            <SectionHeader icon={FileText} title="Prescription History" description={`${analyses.length} saved analyses`} />
-            <div className="mt-4 max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
-              {analyses.length ? (
-                analyses.map((analysis) => {
-                  const isFailed = analysis.status === "failed";
-                  const urgentCount = analysis.medication_warnings.filter((w) => severityRank(w.severity) >= 4).length;
-                  return (
-                    <button
-                      className={cn(
-                        "w-full rounded-md border p-3 text-left transition",
-                        selected?.id === analysis.id ? "border-claro-blue bg-blue-50" : "border-claro-border hover:bg-slate-50"
-                      )}
-                      key={analysis.id}
-                      type="button"
-                      onClick={() => {
-                        setDocumentId(String(analysis.document));
-                        openAnalysisResult(analysis);
-                      }}
-                    >
-                      <span className="block truncate font-semibold text-claro-ink">{analysis.document_title}</span>
-                      <span className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                        <span>
-                          {isFailed
-                            ? "Needs retry"
-                            : `${analysis.medications.length} meds · ${analysis.prescription_date ? formatLocalDate(analysis.prescription_date) : "Date N/A"}`}
-                        </span>
-                        {isFailed ? (
-                          <StatusBadge tone="critical">failed</StatusBadge>
-                        ) : urgentCount > 0 ? (
-                          <StatusBadge tone="critical">{urgentCount} urgent</StatusBadge>
-                        ) : analysis.is_expired ? (
-                          <StatusBadge tone="attention">expired</StatusBadge>
-                        ) : (
-                          <StatusBadge tone="success">active</StatusBadge>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })
-              ) : (
-                <EmptyState title="No analyses yet" message="Upload a prescription above to get started." />
-              )}
-            </div>
-          </section>
-        </aside>
-
-        {!selected ? (
-          <section className="rounded-md border border-claro-border bg-white p-8 shadow-panel">
-            <EmptyState
-              title="Ready to analyze your first prescription"
-              message="Upload a PDF or photo of your prescription on the left to see a daily medicine schedule, allergy check, and doctor questions."
-            />
-          </section>
-        ) : selected.status === "failed" ? (
-          <section>
-            <SafetyNotice title="This prescription could not be analyzed" tone="risk">
-              <p>{selected.failure_reason || "An unexpected error occurred while parsing this file."}</p>
-              <button
-                className="mt-3 inline-flex min-h-10 items-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white"
+                className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white"
                 type="button"
-                onClick={() => runAnalysis(undefined, String(selected.document))}
+                disabled={analyzingDocId !== null}
+                onClick={() => runAnalysis(activeDoc.id)}
               >
                 <RefreshCw className="h-4 w-4" aria-hidden />
-                Retry analysis
+                Try again
               </button>
-            </SafetyNotice>
-          </section>
-        ) : (
-          <div
-            ref={resultPaneRef}
-            className="space-y-6 lg:max-h-[calc(100vh-140px)] lg:overflow-y-auto lg:pr-2"
-          >
-            {/* 1. Prescription Header Summary FIRST for clear context */}
-            <section
-              className={cn(
-                "rounded-md border bg-white p-6 shadow-panel transition",
-                highlightResult ? "border-claro-blue ring-2 ring-blue-200" : "border-claro-border"
-              )}
-            >
-              <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <StatusBadge tone={selected.is_expired ? "attention" : "success"}>
-                      {selected.is_expired ? "Expired (>30 days)" : "Active"}
-                    </StatusBadge>
-                    {prominentWarnings.length > 0 ? (
-                      <StatusBadge tone={hasCriticalAlert ? "critical" : "risk"}>
-                        {prominentWarnings.length} important alert{prominentWarnings.length === 1 ? "" : "s"}
-                      </StatusBadge>
-                    ) : (
-                      <StatusBadge tone="success">No urgent alerts</StatusBadge>
-                    )}
-                    <span className="text-xs font-medium text-slate-500">{selected.source_document_reference}</span>
-                  </div>
-                  <h2 className="mt-2 text-2xl font-semibold text-claro-ink">{selected.document_title}</h2>
-                  <p className="mt-3 text-base leading-7 text-slate-700">{selected.summary}</p>
-                </div>
-
-                <dl className="shrink-0 space-y-2 rounded-md border border-claro-border bg-claro-muted p-4 text-sm md:w-64">
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-slate-500">Doctor</dt>
-                    <dd className="text-right font-semibold text-claro-ink">{selected.prescribed_by || "Not listed"}</dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-slate-500">Prescribed</dt>
-                    <dd className="font-medium text-slate-800">{formatLocalDate(selected.prescription_date)}</dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-slate-500">Review by</dt>
-                    <dd className="font-medium text-slate-800">{formatLocalDate(selected.expiry_date)}</dd>
-                  </div>
-                </dl>
-              </div>
-
-              {allergySummary ? (
-                <div
-                  className={cn(
-                    "mt-4 flex items-center gap-2 rounded-md border px-3 py-2 text-sm",
-                    (selected.analysis_payload?.allergy_match_count ?? 0) > 0
-                      ? "border-red-200 bg-red-50 font-medium text-red-900"
-                      : "border-emerald-200 bg-emerald-50 text-emerald-900"
-                  )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-5 space-y-6">
+          {/* Pinned Allergy / Urgent Strip */}
+          {urgentWarning ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-red-200 bg-red-50 px-5 py-3 text-sm text-red-900">
+              <span className="flex items-center gap-2 font-semibold">
+                <ShieldAlert className="h-4 w-4 shrink-0 text-claro-critical" aria-hidden />
+                {urgentWarning.title}
+              </span>
+              {urgentWarning.medication ? (
+                <button
+                  className="font-semibold underline"
+                  type="button"
+                  onClick={() => jumpToMedication(urgentWarning.medication)}
                 >
-                  {(selected.analysis_payload?.allergy_match_count ?? 0) > 0 ? (
-                    <ShieldAlert className="h-4 w-4 shrink-0 text-claro-critical" aria-hidden />
-                  ) : (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-                  )}
-                  <span>{allergySummary}</span>
-                </div>
+                  View {urgentWarning.medication_name || "medicine"}
+                </button>
               ) : null}
-            </section>
+            </div>
+          ) : null}
 
-            {/* 2. Prominent Critical / High / Moderate Safety Alerts ONLY */}
-            {prominentWarnings.length > 0 ? (
-              <section
+          {/* Warm Hero Summary Card */}
+          <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
                 className={cn(
-                  "rounded-md border p-5 shadow-panel",
-                  hasCriticalAlert ? "border-red-300 bg-red-50" : "border-amber-200 bg-amber-50/70"
+                  "rounded-full px-2.5 py-1 text-xs font-semibold",
+                  selected.is_expired ? "bg-amber-50 text-amber-800" : "bg-emerald-50 text-emerald-700"
                 )}
               >
-                <div className="flex items-center gap-2">
-                  <AlertTriangle className={cn("h-5 w-5", hasCriticalAlert ? "text-claro-critical" : "text-amber-700")} aria-hidden />
-                  <h3 className="text-lg font-semibold text-claro-ink">Important Safety Alerts</h3>
-                </div>
-                <p className="mt-1 text-sm text-slate-700">
-                  Review these before starting or refilling this prescription. Minor cautions are listed inside each medicine card below.
-                </p>
-                <div className="mt-4 max-h-[300px] space-y-3 overflow-y-auto pr-1">
-                  {prominentWarnings.map((warning) => (
-                    <article className="rounded-md border border-white/80 bg-white p-4 shadow-sm" key={warning.id}>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <StatusBadge tone={severityTone(warning.severity)}>{warning.severity}</StatusBadge>
-                          <h4 className="font-semibold text-claro-ink">{warning.title}</h4>
+                {selected.is_expired ? "Older than 30 days" : "Active prescription"}
+              </span>
+              <span className="text-xs text-slate-500">
+                {selected.prescribed_by || "Doctor not listed"} · {formatLocalDate(selected.prescription_date)}
+              </span>
+            </div>
+
+            <h1 className="mt-2 text-2xl font-semibold tracking-tight text-claro-ink sm:text-3xl">
+              {selected.document_title}
+            </h1>
+            <p className="mt-3 text-base leading-7 text-slate-600">{selected.summary}</p>
+
+            {allergySummary ? (
+              <div
+                className={cn(
+                  "mt-5 inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-semibold",
+                  (selected.analysis_payload?.allergy_match_count ?? 0) > 0
+                    ? "bg-red-100 text-red-900"
+                    : "bg-emerald-50 text-emerald-800"
+                )}
+              >
+                {(selected.analysis_payload?.allergy_match_count ?? 0) > 0 ? (
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                )}
+                <span>{allergySummary}</span>
+              </div>
+            ) : null}
+          </section>
+
+          {/* Airy Underline Tabs */}
+          <nav className="flex gap-6 overflow-x-auto border-b border-slate-200 px-1" aria-label="Prescription sections">
+            {(
+              [
+                { key: "summary", label: "Summary" },
+                { key: "schedule", label: "Daily Schedule" },
+                { key: "medicines", label: `Medicines (${selected.medications.length})` },
+                { key: "questions", label: "Questions" }
+              ] as Array<{ key: ResultTab; label: string }>
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setActiveTab(tab.key)}
+                className={cn(
+                  "shrink-0 border-b-2 pb-3 text-sm font-semibold transition",
+                  activeTab === tab.key
+                    ? "border-claro-blue text-claro-blue"
+                    : "border-transparent text-slate-500 hover:text-claro-ink"
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Tab 1: Summary */}
+          {activeTab === "summary" ? (
+            <div className="space-y-5">
+              <div className="grid gap-4 sm:grid-cols-3">
+                <MiniInfoTile label="Prescribed by" value={selected.prescribed_by || "Not listed"} />
+                <MiniInfoTile label="Date" value={formatLocalDate(selected.prescription_date)} />
+                <MiniInfoTile label="Review by" value={formatLocalDate(selected.expiry_date)} />
+              </div>
+
+              {prominentWarnings.length > 0 ? (
+                <section
+                  className={cn(
+                    "rounded-2xl border p-6",
+                    hasCriticalAlert ? "border-red-200 bg-red-50/70" : "border-amber-200 bg-amber-50/60"
+                  )}
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className={cn("h-5 w-5", hasCriticalAlert ? "text-claro-critical" : "text-amber-700")} aria-hidden />
+                    <h2 className="text-base font-semibold text-claro-ink">Things to check first</h2>
+                  </div>
+                  <div className="mt-4 space-y-3">
+                    {prominentWarnings.map((warning) => (
+                      <div className="rounded-xl bg-white p-4 shadow-sm" key={warning.id}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-claro-ink">{warning.title}</span>
+                          {warning.medication ? (
+                            <button
+                              className="text-xs font-semibold text-claro-blue underline"
+                              type="button"
+                              onClick={() => jumpToMedication(warning.medication)}
+                            >
+                              View {warning.medication_name || "medicine"}
+                            </button>
+                          ) : null}
                         </div>
-                        {warning.medication ? (
-                          <button
-                            className="text-xs font-semibold text-claro-blue underline"
-                            type="button"
-                            onClick={() => jumpToMedication(warning.medication)}
-                          >
-                            View {warning.medication_name || "medicine"}
-                          </button>
+                        <p className="mt-1.5 text-sm leading-6 text-slate-600">{warning.message}</p>
+                        {warning.action_prompt ? (
+                          <p className="mt-2 text-xs font-semibold text-claro-ink">{warning.action_prompt}</p>
                         ) : null}
                       </div>
-                      <p className="mt-2 text-sm leading-6 text-slate-700">{warning.message}</p>
-                      {warning.action_prompt ? (
-                        <p className="mt-2 text-sm font-semibold text-claro-ink">{warning.action_prompt}</p>
-                      ) : null}
-                    </article>
-                  ))}
-                </div>
-              </section>
-            ) : null}
+                    ))}
+                  </div>
+                </section>
+              ) : (
+                <section className="flex items-center gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/60 p-5 text-sm text-emerald-900">
+                  <CheckCircle2 className="h-5 w-5 shrink-0 text-claro-mint" aria-hidden />
+                  <span>No urgent allergy, duplicate, or expiry alerts were found on this prescription.</span>
+                </section>
+              )}
+            </div>
+          ) : null}
 
-            {/* 3. Daily Schedule View */}
-            {Object.values(dailySchedule).some((items) => items.length > 0) ? (
-              <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-                <SectionHeader
-                  icon={Clock}
-                  title="Daily Schedule at a Glance"
-                  description="Simple time-of-day guide built from this prescription. Always follow your doctor's exact label if anything differs."
-                />
-                <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-                  {SCHEDULE_SLOTS.map(({ key, label, icon: SlotIcon }) => {
-                    const items = dailySchedule[key] ?? [];
-                    return (
-                      <div
-                        className={cn(
-                          "rounded-md border p-3",
-                          items.length ? "border-blue-200 bg-blue-50/40" : "border-slate-200 bg-slate-50/50"
-                        )}
-                        key={key}
-                      >
-                        <div className="flex items-center gap-1.5 text-sm font-semibold text-claro-ink">
-                          <SlotIcon className={cn("h-4 w-4", items.length ? "text-claro-blue" : "text-slate-400")} aria-hidden />
-                          <span>{label}</span>
-                        </div>
-                        {items.length ? (
-                          <ul className="mt-2.5 space-y-2 text-xs">
-                            {items.map((slot, idx) => (
-                              <li key={`${slot.medication_id}-${idx}`}>
-                                <button
-                                  className="block w-full rounded bg-white p-2 text-left shadow-sm ring-1 ring-slate-200 transition hover:ring-claro-blue"
-                                  type="button"
-                                  onClick={() => jumpToMedication(slot.medication_id)}
-                                >
-                                  <span className="block font-semibold text-claro-ink">{slot.brand_name}</span>
-                                  <span className="mt-0.5 block text-slate-600">{slot.dosage}</span>
-                                  <span className="mt-1 inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
-                                    {slot.food_relation_label}
-                                  </span>
-                                </button>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <p className="mt-2 text-xs text-slate-400">None</p>
-                        )}
+          {/* Tab 2: Daily Schedule */}
+          {activeTab === "schedule" ? (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {SCHEDULE_SLOTS.map(({ key, label, icon: SlotIcon, tone }) => {
+                const items = dailySchedule[key] ?? [];
+                return (
+                  <section
+                    key={key}
+                    className={cn(
+                      "rounded-2xl border p-5",
+                      items.length ? tone : "border-slate-200/70 bg-white/70 text-slate-400"
+                    )}
+                  >
+                    <div className="flex items-center gap-2 text-sm font-semibold">
+                      <SlotIcon className="h-4 w-4" aria-hidden />
+                      <span>{label}</span>
+                    </div>
+                    {items.length ? (
+                      <div className="mt-3 space-y-2.5">
+                        {items.map((slot, idx) => (
+                          <button
+                            key={`${slot.medication_id}-${idx}`}
+                            type="button"
+                            onClick={() => jumpToMedication(slot.medication_id)}
+                            className="block w-full rounded-xl bg-white p-3 text-left text-claro-ink shadow-sm transition hover:ring-2 hover:ring-blue-200"
+                          >
+                            <p className="font-semibold">{slot.brand_name}</p>
+                            <p className="mt-0.5 text-xs text-slate-600">
+                              {slot.dosage} · {slot.food_relation_label}
+                            </p>
+                          </button>
+                        ))}
                       </div>
-                    );
-                  })}
+                    ) : (
+                      <p className="mt-3 text-xs">No medicines scheduled</p>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {/* Tab 3: Medicines */}
+          {activeTab === "medicines" ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm text-slate-600">
+                  {medicineScope === "selected"
+                    ? `${selected.medications.length} in this prescription`
+                    : `${allMedications.length} across all saved prescriptions`}
+                </p>
+                <div className="inline-flex rounded-full bg-slate-100 p-1">
+                  <button
+                    className={cn(
+                      "rounded-full px-3 py-1 text-xs font-semibold transition",
+                      medicineScope === "selected" ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+                    )}
+                    type="button"
+                    onClick={() => setMedicineScope("selected")}
+                  >
+                    This Rx
+                  </button>
+                  <button
+                    className={cn(
+                      "rounded-full px-3 py-1 text-xs font-semibold transition",
+                      medicineScope === "all" ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+                    )}
+                    type="button"
+                    onClick={() => setMedicineScope("all")}
+                  >
+                    All ({allMedications.length})
+                  </button>
                 </div>
-              </section>
-            ) : null}
-
-            {/* 4. Scoped Medicine Cards */}
-            <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <SectionHeader
-                  icon={Pill}
-                  title={medicineScope === "selected" ? "Medicines in This Prescription" : "All Saved Medicines"}
-                  description={
-                    medicineScope === "selected"
-                      ? `${selected.medications.length} medicine(s) extracted from this prescription.`
-                      : `${allMedications.length} medicine(s) across all analyzed prescriptions.`
-                  }
-                />
-                <SegmentedControl
-                  label="Medicine scope"
-                  value={medicineScope}
-                  onChange={(value) => setMedicineScope(value as "selected" | "all")}
-                  options={[
-                    { value: "selected", label: `This Rx (${selected.medications.length})` },
-                    { value: "all", label: `All (${allMedications.length})` }
-                  ]}
-                />
               </div>
-              <div className="mt-5 max-h-[600px] space-y-4 overflow-y-auto pr-1">
-                {displayedMedications.length ? (
-                  displayedMedications.map((medication) => (
-                    <MedicationCard
-                      key={medication.id}
-                      medication={medication}
-                      highlighted={highlightedMedId === medication.id}
-                    />
-                  ))
-                ) : (
-                  <EmptyState title="No medicines to display" message="Analyze a prescription to view medicine details." />
-                )}
-              </div>
-            </section>
 
-            {/* 5. Doctor / Pharmacist Questions */}
-            {doctorQuestions.length > 0 ? (
-              <section className="rounded-md border border-blue-200 bg-blue-50/70 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-4">
+                {displayedMedications.map((med) => (
+                  <CalmMedicineCard
+                    key={med.id}
+                    medication={med}
+                    highlighted={highlightedMedId === med.id}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Tab 4: Doctor / Pharmacist Questions */}
+          {activeTab === "questions" ? (
+            <div className="space-y-4">
+              <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <Stethoscope className="h-5 w-5 text-claro-blue" aria-hidden />
-                    <h3 className="text-lg font-semibold text-claro-ink">Questions for Your Doctor or Pharmacist</h3>
+                    <h2 className="text-base font-semibold text-claro-ink">Questions for your doctor or pharmacist</h2>
                   </div>
                   <CopyQuestionsButton
                     questions={doctorQuestions}
                     heading={`Questions about ${selected.document_title}:`}
                   />
                 </div>
-                <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-6 text-slate-800">
-                  {doctorQuestions.map((q, idx) => (
-                    <li key={idx}>{q}</li>
-                  ))}
-                </ul>
+                {doctorQuestions.length ? (
+                  <ol className="mt-4 space-y-3 text-sm leading-6 text-slate-700">
+                    {doctorQuestions.map((q, idx) => (
+                      <li className="flex gap-3 rounded-xl bg-slate-50 p-3.5" key={idx}>
+                        <span className="font-semibold text-claro-blue">{idx + 1}.</span>
+                        <span>{q}</span>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="mt-3 text-sm text-slate-500">No specific questions generated.</p>
+                )}
               </section>
-            ) : null}
 
-            {/* Calm footer metadata */}
-            <div className="rounded-md bg-claro-muted p-4 text-xs text-slate-500">
-              <details>
-                <summary className="cursor-pointer font-semibold text-slate-600 hover:text-claro-ink">
-                  Analysis details &amp; safety notes
-                </summary>
-                <div className="mt-2 space-y-1">
-                  <p>Model: {selected.model_name} · Prompt: {selected.prompt_version}</p>
-                  {selected.safety_review_notes.length ? (
-                    <ul className="list-disc space-y-1 pl-5">
-                      {selected.safety_review_notes.map((note, idx) => (
-                        <li key={idx}>{note}</li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </div>
-              </details>
+              <p className="px-2 text-xs leading-5 text-slate-500">
+                Always follow the instructions printed on your pharmacy label and ask a pharmacist before stopping or combining medicines.
+              </p>
             </div>
-          </div>
-        )}
-      </div>
-    </main>
+          ) : null}
+        </div>
+      )}
+
+      <DocumentPreviewDrawer
+        open={previewOpen}
+        documentId={activeDoc.id}
+        title={activeDoc.title}
+        filename={activeDoc.original_filename ?? selected?.source_document_reference}
+        contentType={activeDoc.content_type}
+        token={token}
+        onClose={() => setPreviewOpen(false)}
+      />
+    </div>
   );
 }
 
-function MedicationCard({
+function MiniInfoTile({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+      <p className="text-xs font-medium text-slate-500">{label}</p>
+      <p className="mt-1 truncate text-sm font-semibold text-claro-ink">{value}</p>
+    </div>
+  );
+}
+
+function CalmMedicineCard({
   medication,
   highlighted
 }: {
   medication: Medication;
   highlighted?: boolean;
 }) {
-  const [showMore, setShowMore] = useState(false);
+  const [open, setOpen] = useState(false);
   const schedule = medication.schedules[0];
   const foodLabel = schedule?.notification_plan?.food_relation_label;
   const duration = schedule?.notification_plan?.duration;
-  const missedDoseNote = schedule?.notification_plan?.missed_dose_note;
-  const severeMedWarnings = medication.warnings.filter((w) => severityRank(w.severity) >= 4);
+  const missedNote = schedule?.notification_plan?.missed_dose_note;
+  const severeWarnings = medication.warnings.filter((w) => severityRank(w.severity) >= 4);
 
   return (
     <article
       id={`med-card-${medication.id}`}
       className={cn(
-        "rounded-md border p-4 transition",
+        "rounded-2xl border bg-white p-5 shadow-sm transition sm:p-6",
         highlighted
-          ? "border-claro-blue bg-blue-50/40 ring-2 ring-blue-200"
-          : severeMedWarnings.length
-            ? "border-red-200 bg-red-50/20"
-            : "border-claro-border bg-white"
+          ? "border-claro-blue ring-2 ring-blue-200"
+          : severeWarnings.length
+            ? "border-red-200"
+            : "border-slate-200/80"
       )}
     >
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-lg font-semibold text-claro-ink">
             {medication.brand_name}{" "}
-            {medication.strength ? <span className="text-base font-medium text-slate-600">{medication.strength}</span> : null}
+            {medication.strength ? <span className="text-base font-normal text-slate-500">{medication.strength}</span> : null}
           </h3>
-          <p className="mt-0.5 text-sm text-slate-600">
-            Generic: {medication.active_ingredient} · {medication.route || "oral"}
+          <p className="mt-0.5 text-xs text-slate-500">
+            Generic: {medication.active_ingredient}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {foodLabel ? <StatusBadge tone="info">{foodLabel}</StatusBadge> : null}
-          {duration ? <StatusBadge tone="neutral">{duration}</StatusBadge> : null}
+        <div className="flex flex-wrap gap-1.5">
+          {foodLabel ? (
+            <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-claro-blue">
+              {foodLabel}
+            </span>
+          ) : null}
+          {duration ? (
+            <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
+              {duration}
+            </span>
+          ) : null}
         </div>
       </div>
 
-      {severeMedWarnings.length ? (
-        <div className="mt-3 space-y-2">
-          {severeMedWarnings.map((warning) => (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900" key={warning.id}>
-              <StatusBadge tone={severityTone(warning.severity)}>{warning.severity}</StatusBadge>
-              <span className="ml-2 font-semibold">{warning.title}</span>
-              <p className="mt-1 text-xs leading-5">{warning.message}</p>
+      {severeWarnings.length ? (
+        <div className="mt-4 space-y-2">
+          {severeWarnings.map((w) => (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-900" key={w.id}>
+              <p className="font-semibold">{w.title}</p>
+              <p className="mt-0.5 text-xs leading-5">{w.message}</p>
             </div>
           ))}
         </div>
       ) : null}
 
-      <dl className="mt-4 grid gap-4 text-sm sm:grid-cols-2">
+      <div className="mt-4 grid gap-4 text-sm sm:grid-cols-2">
         <div>
-          <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500">What it&apos;s for</dt>
-          <dd className="mt-1 leading-6 text-slate-800">{medication.purpose || "Not listed"}</dd>
+          <p className="text-xs font-medium text-slate-500">What it&apos;s for</p>
+          <p className="mt-1 leading-6 text-slate-800">{medication.purpose || "Not listed"}</p>
         </div>
         <div>
-          <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500">How to take</dt>
-          <dd className="mt-1 leading-6 text-slate-800">
+          <p className="text-xs font-medium text-slate-500">How to take</p>
+          <p className="mt-1 leading-6 text-slate-800">
             {schedule ? `${schedule.dosage} · ${schedule.frequency}` : medication.usage_guidance || "Follow label"}
-          </dd>
-          {schedule?.instructions ? (
-            <p className="mt-1 text-xs leading-5 text-slate-600">{schedule.instructions}</p>
-          ) : null}
+          </p>
         </div>
-      </dl>
+      </div>
 
       <button
         className="mt-4 inline-flex items-center gap-1.5 text-xs font-semibold text-claro-blue hover:underline"
         type="button"
-        aria-expanded={showMore}
-        onClick={() => setShowMore((open) => !open)}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
       >
-        <ChevronDown className={cn("h-4 w-4 transition", showMore && "rotate-180")} aria-hidden />
-        {showMore
-          ? "Hide safety & side-effect details"
-          : "Side effects, alcohol, driving & missed-dose details"}
+        <ChevronDown className={cn("h-4 w-4 transition", open && "rotate-180")} aria-hidden />
+        {open ? "Hide safety details" : "Safety, side effects & missed dose"}
       </button>
 
-      {showMore ? (
-        <div className="mt-4 space-y-3 border-t border-claro-border pt-4">
-          <div className="grid gap-3 md:grid-cols-2">
-            <SafetyList icon={Utensils} title="Food notes" items={medication.food_warnings} />
-            <SafetyList icon={AlertTriangle} title="Possible side effects" items={medication.side_effects} />
-          </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            <Caution icon={Wine} label="Alcohol" text={medication.alcohol_warning} />
-            <Caution icon={Car} label="Driving" text={medication.driving_warning} />
-            <Caution icon={Stethoscope} label="Pregnancy" text={medication.pregnancy_breastfeeding_note} />
-          </div>
-          {missedDoseNote ? (
-            <div className="rounded-md border border-slate-200 bg-claro-muted p-3 text-sm">
-              <p className="font-semibold text-claro-ink">If you miss a dose</p>
-              <p className="mt-1 leading-6 text-slate-700">{missedDoseNote}</p>
+      {open ? (
+        <div className="mt-4 space-y-3 border-t border-slate-100 pt-4 text-sm">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="rounded-xl bg-slate-50 p-3.5">
+              <p className="flex items-center gap-1.5 font-semibold text-claro-ink">
+                <Utensils className="h-3.5 w-3.5 text-claro-blue" aria-hidden /> Food notes
+              </p>
+              <p className="mt-1.5 text-xs leading-5 text-slate-600">
+                {medication.food_warnings.length ? medication.food_warnings.join(" • ") : "No special food restriction noted."}
+              </p>
             </div>
-          ) : null}
+            <div className="rounded-xl bg-slate-50 p-3.5">
+              <p className="flex items-center gap-1.5 font-semibold text-claro-ink">
+                <AlertTriangle className="h-3.5 w-3.5 text-claro-amber" aria-hidden /> Side effects
+              </p>
+              <p className="mt-1.5 text-xs leading-5 text-slate-600">
+                {medication.side_effects.length ? medication.side_effects.join(", ") : "None listed."}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3 text-xs">
+            <div className="rounded-xl bg-slate-50 p-3">
+              <p className="flex items-center gap-1.5 font-semibold text-claro-ink">
+                <Wine className="h-3.5 w-3.5 text-claro-blue" aria-hidden /> Alcohol
+              </p>
+              <p className="mt-1 leading-5 text-slate-600">{medication.alcohol_warning || "Ask your pharmacist."}</p>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-3">
+              <p className="flex items-center gap-1.5 font-semibold text-claro-ink">
+                <Car className="h-3.5 w-3.5 text-claro-blue" aria-hidden /> Driving
+              </p>
+              <p className="mt-1 leading-5 text-slate-600">{medication.driving_warning || "Avoid if dizzy."}</p>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-3">
+              <p className="flex items-center gap-1.5 font-semibold text-claro-ink">
+                <Stethoscope className="h-3.5 w-3.5 text-claro-blue" aria-hidden /> Missed dose
+              </p>
+              <p className="mt-1 leading-5 text-slate-600">{missedNote || "Never double up doses."}</p>
+            </div>
+          </div>
         </div>
       ) : null}
     </article>
   );
 }
 
-function SafetyList({ icon: Icon, title, items }: { icon: typeof AlertTriangle; title: string; items: string[] }) {
-  return (
-    <section className="rounded-md bg-claro-muted p-3">
-      <div className="flex items-center gap-2">
-        <Icon className="h-4 w-4 text-claro-blue" aria-hidden />
-        <h4 className="text-sm font-semibold text-claro-ink">{title}</h4>
-      </div>
-      {items.length ? (
-        <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-6 text-slate-700">
-          {items.map((item, idx) => (
-            <li key={idx}>{item}</li>
-          ))}
-        </ul>
-      ) : (
-        <p className="mt-2 text-sm text-slate-500">No notes extracted.</p>
-      )}
-    </section>
-  );
-}
-
-function Caution({ icon: Icon, label, text }: { icon: typeof Wine; label: string; text: string }) {
-  return (
-    <div className="rounded-md border border-claro-border p-3 text-sm">
-      <div className="flex items-center gap-2 font-semibold text-claro-ink">
-        <Icon className="h-4 w-4 text-claro-blue" aria-hidden />
-        {label}
-      </div>
-      <p className="mt-2 leading-6 text-slate-600">{text || "No specific note extracted."}</p>
-    </div>
-  );
-}
-
 function severityRank(severity: string) {
   return { critical: 5, high: 4, moderate: 3, low: 2, info: 1 }[severity] ?? 0;
-}
-
-function severityTone(severity: string): "neutral" | "info" | "success" | "attention" | "risk" | "critical" {
-  if (severity === "critical") return "critical";
-  if (severity === "high") return "risk";
-  if (severity === "moderate") return "attention";
-  if (severity === "low" || severity === "info") return "info";
-  return "neutral";
 }
