@@ -7,29 +7,21 @@ import {
   AlertCircle,
   Apple,
   BookOpen,
-  BrainCircuit,
+  CheckCircle2,
+  Droplets,
   Dumbbell,
   Loader2,
-  Moon,
   Plus,
-  RefreshCw,
   Search,
   ShieldAlert,
   Smile,
+  Sparkles,
+  Stethoscope,
   Thermometer,
   Zap
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import {
-  FormField,
-  InlineValidation,
-  PageHeader,
-  SafetyNotice,
-  SectionHeader,
-  SegmentedControl,
-  StatusBadge,
-  SuccessLine
-} from "@/components/design-system";
+import { ReadAloudButton, formatLocalDate } from "@/components/analysis-helpers";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
 import { apiGet, apiJson } from "@/lib/api";
 import { useSession } from "@/lib/session";
@@ -59,6 +51,9 @@ type JournalEntry = {
   energy: number | null;
   pain: number | null;
   water_ml: number | null;
+  systolic_bp: number | null;
+  diastolic_bp: number | null;
+  blood_sugar_mg_dl: number | null;
   tags: string[];
 };
 
@@ -73,43 +68,89 @@ type LifestylePlan = {
   safety_notes: string[];
   model_name: string;
   prompt_version: string;
+  generated_at?: string;
 };
 
-const inputClass =
-  "w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 outline-none transition focus:border-claro-blue focus:ring-2 focus:ring-blue-100";
+type DailyTab = "checkin" | "plans" | "history";
+type CheckInMode = "symptom" | "journal";
 
-const symptomChips = ["Headache", "Fever", "Fatigue", "Cough", "Nausea", "Body pain"];
-const tagChips = ["work", "medicine", "food", "sleep", "stress", "exercise"];
+const SYMPTOM_CHIPS = ["Headache", "Fever", "Fatigue", "Cough", "Nausea", "Body pain"];
+const TAG_CHIPS = ["work", "medicine", "food", "sleep", "stress", "exercise"];
+const SEVERITY_OPTIONS = [
+  { value: "mild", label: "Mild", active: "bg-emerald-600 text-white" },
+  { value: "moderate", label: "Moderate", active: "bg-amber-600 text-white" },
+  { value: "severe", label: "Severe", active: "bg-rose-600 text-white" },
+  { value: "critical", label: "Critical", active: "bg-red-700 text-white" }
+];
+
+const inputClass =
+  "w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-claro-blue focus:ring-2 focus:ring-blue-100";
 
 export default function DailyHealthPage() {
   const router = useRouter();
   const { token, isReady, isSignedIn } = useSession();
+
+  const [activeTab, setActiveTab] = useState<DailyTab>("checkin");
+  const [checkInMode, setCheckInMode] = useState<CheckInMode>("symptom");
+
+  // Symptom state
   const [symptom, setSymptom] = useState("");
   const [severity, setSeverity] = useState("mild");
   const [painLevel, setPainLevel] = useState(0);
   const [symptomNotes, setSymptomNotes] = useState("");
+  const [tags, setTags] = useState<string[]>([]);
+
+  // Journal state
   const [journalTitle, setJournalTitle] = useState("");
   const [journalNotes, setJournalNotes] = useState("");
-  const [mood, setMood] = useState(5);
-  const [stress, setStress] = useState(5);
+  const [mood, setMood] = useState(7);
+  const [stress, setStress] = useState(4);
+  const [energy, setEnergy] = useState(7);
   const [sleepHours, setSleepHours] = useState("");
-  const [energy, setEnergy] = useState(5);
-  const [tags, setTags] = useState<string[]>([]);
+  const [waterMl, setWaterMl] = useState("");
+  const [systolicBp, setSystolicBp] = useState("");
+  const [diastolicBp, setDiastolicBp] = useState("");
+  const [bloodSugar, setBloodSugar] = useState("");
+
+  // History & Plans
   const [search, setSearch] = useState("");
-  const [planTab, setPlanTab] = useState("diet");
+  const [planTab, setPlanTab] = useState<"diet" | "exercise">("diet");
   const [symptoms, setSymptoms] = useState<SymptomLog[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
   const [plans, setPlans] = useState<LifestylePlan[]>([]);
-  const [status, setStatus] = useState<"idle" | "loading" | "saving" | "planning" | "loaded" | "error">("loading");
-  const [message, setMessage] = useState("");
+
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [planningType, setPlanningType] = useState<"diet" | "exercise" | null>(null);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [successMsg, setSuccessMsg] = useState("");
 
   const severeSymptom = severity === "severe" || severity === "critical" || painLevel >= 8;
-  const filteredPlans = useMemo(() => plans.filter((plan) => plan.plan_type === planTab), [planTab, plans]);
+  const filteredPlans = useMemo(
+    () => plans.filter((plan) => plan.plan_type === planTab),
+    [planTab, plans]
+  );
+
+  const filteredJournal = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return journal;
+    return journal.filter((entry) =>
+      [entry.title, entry.notes, ...entry.tags].join(" ").toLowerCase().includes(q)
+    );
+  }, [journal, search]);
+
+  const filteredSymptoms = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return symptoms;
+    return symptoms.filter((s) =>
+      [s.symptom, s.notes, s.severity, ...s.triggers].join(" ").toLowerCase().includes(q)
+    );
+  }, [symptoms, search]);
 
   useEffect(() => {
     if (!isReady) return;
     if (!isSignedIn) {
-      setStatus("idle");
+      setLoading(false);
       return;
     }
     loadHistory();
@@ -117,36 +158,35 @@ export default function DailyHealthPage() {
   }, [isReady, isSignedIn]);
 
   async function loadHistory() {
-    setStatus("loading");
-    setMessage("");
+    setLoading(true);
+    setErrorMsg("");
     try {
-      const query = search ? `?q=${encodeURIComponent(search)}` : "";
       const [symptomData, journalData, planData] = await Promise.all([
         apiGet<SymptomLog[]>("/daily-health/symptoms/", token),
-        apiGet<JournalEntry[]>(`/daily-health/journal/${query}`, token),
+        apiGet<JournalEntry[]>("/daily-health/journal/", token),
         apiGet<LifestylePlan[]>("/daily-health/plans/", token)
       ]);
       setSymptoms(symptomData);
       setJournal(journalData);
       setPlans(planData);
-      setStatus("loaded");
     } catch {
-      setStatus("error");
-      setMessage("Could not load daily health history. Check your session and try again.");
+      setErrorMsg("Could not load your daily health records. Please refresh.");
+    } finally {
+      setLoading(false);
     }
   }
 
   async function submitSymptom(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!symptom.trim()) {
-      setStatus("error");
-      setMessage("Add a symptom before logging your check-in.");
+      setErrorMsg("Choose or type a symptom first.");
       return;
     }
-    setStatus("saving");
-    setMessage("");
+    setSaving(true);
+    setErrorMsg("");
+    setSuccessMsg("");
     try {
-      await apiJson<SymptomLog>("/daily-health/symptoms/", {
+      const saved = await apiJson<SymptomLog>("/daily-health/symptoms/", {
         method: "POST",
         token,
         body: {
@@ -155,423 +195,684 @@ export default function DailyHealthPage() {
           pain_level: painLevel,
           started_at: new Date().toISOString(),
           triggers: tags,
-          notes: symptomNotes
+          notes: symptomNotes.trim()
         }
       });
+      setSymptoms((curr) => [saved, ...curr]);
       setSymptom("");
+      setSeverity("mild");
       setPainLevel(0);
       setSymptomNotes("");
-      await loadHistory();
-      setMessage(severeSymptom ? "Symptom logged. Care guidance is visible because this may need medical attention." : "Symptom logged.");
+      setTags([]);
+      setSuccessMsg(
+        saved.doctor_consultation_recommended
+          ? "Symptom saved. Because this is severe, consider checking with a doctor."
+          : "Symptom logged to your health history."
+      );
     } catch {
-      setStatus("error");
-      setMessage("Could not save symptom. Check required fields and try again.");
+      setErrorMsg("Could not save symptom. Please try again.");
+    } finally {
+      setSaving(false);
     }
   }
 
   async function submitJournal(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setStatus("saving");
-    setMessage("");
+    setSaving(true);
+    setErrorMsg("");
+    setSuccessMsg("");
     try {
-      await apiJson<JournalEntry>("/daily-health/journal/", {
+      const saved = await apiJson<JournalEntry>("/daily-health/journal/", {
         method: "POST",
         token,
         body: {
           entry_date: new Date().toISOString().slice(0, 10),
-          title: journalTitle,
-          notes: journalNotes,
+          title: journalTitle.trim(),
+          notes: journalNotes.trim(),
           mood,
           stress,
-          sleep_hours: sleepHours || null,
           energy,
-          pain: painLevel,
+          sleep_hours: sleepHours ? Number(sleepHours) : null,
+          water_ml: waterMl ? Number(waterMl) : null,
+          systolic_bp: systolicBp ? Number(systolicBp) : null,
+          diastolic_bp: diastolicBp ? Number(diastolicBp) : null,
+          blood_sugar_mg_dl: bloodSugar ? Number(bloodSugar) : null,
           tags
         }
       });
+      setJournal((curr) => [saved, ...curr]);
       setJournalTitle("");
       setJournalNotes("");
       setSleepHours("");
-      await loadHistory();
-      setMessage("Daily journal entry saved.");
+      setWaterMl("");
+      setSystolicBp("");
+      setDiastolicBp("");
+      setBloodSugar("");
+      setTags([]);
+      setSuccessMsg("Journal entry saved for today.");
     } catch {
-      setStatus("error");
-      setMessage("Could not save journal entry. Check values and try again.");
+      setErrorMsg("Could not save journal entry. Check your numbers and try again.");
+    } finally {
+      setSaving(false);
     }
   }
 
   async function generatePlan(planType: "diet" | "exercise") {
-    setStatus("planning");
-    setMessage("");
+    setPlanningType(planType);
     setPlanTab(planType);
+    setErrorMsg("");
+    setSuccessMsg("");
     try {
-      await apiJson<LifestylePlan>("/daily-health/plans/", {
+      const created = await apiJson<LifestylePlan>("/daily-health/plans/", {
         method: "POST",
         token,
         body: { plan_type: planType }
       });
-      await loadHistory();
-      setMessage(`${planType === "diet" ? "Diet" : "Exercise"} plan generated with restrictions and doctor prompts.`);
+      setPlans((curr) => [created, ...curr]);
+      setSuccessMsg(`Created a personalized ${planType} plan using your profile and reports.`);
     } catch {
-      setStatus("error");
-      setMessage("Could not generate lifestyle plan. Complete profile context and try again.");
+      setErrorMsg("Could not generate plan right now. Please try again.");
+    } finally {
+      setPlanningType(null);
     }
   }
 
   function toggleTag(tag: string) {
-    setTags((current) => current.includes(tag) ? current.filter((item) => item !== tag) : [...current, tag]);
+    setTags((curr) => (curr.includes(tag) ? curr.filter((t) => t !== tag) : [...curr, tag]));
   }
 
-  if (!isReady || status === "loading") {
+  if (!isReady || loading) {
     return (
-      <main className="min-h-screen bg-claro-background p-6">
+      <div className="p-6">
         <LoadingState title="Loading daily health" />
-      </main>
+      </div>
     );
   }
 
   if (!isSignedIn) {
     return (
-      <main className="min-h-screen bg-claro-background p-6">
+      <div className="p-6">
         <UnauthorizedState
           action={
-            <button className="min-h-11 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white" type="button" onClick={() => router.push("/signin")}>
+            <button
+              className="min-h-11 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white"
+              type="button"
+              onClick={() => router.push("/signin")}
+            >
               Sign in
             </button>
           }
         />
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="min-h-screen bg-claro-background">
-      <PageHeader
-        eyebrow="Daily Health"
-        title="Quick Check-In, Journal, And Lifestyle Plans"
-        description="Capture symptoms and daily signals quickly, then turn profile/report context into conservative diet and exercise plans."
-        actions={
-          <button className="inline-flex min-h-11 items-center gap-2 rounded-md border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700" type="button" onClick={loadHistory}>
-            <RefreshCw className="h-4 w-4" aria-hidden />
-            Refresh
+    <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
+      {/* Warm Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-sm font-medium text-claro-mint">Daily Health</p>
+          <h1 className="mt-1 text-3xl font-semibold tracking-tight text-claro-ink">
+            How are you feeling today?
+          </h1>
+          <p className="mt-1.5 max-w-xl text-base text-slate-600">
+            Log symptoms or a quick daily note, and generate personalized diet &amp; exercise plans grounded in your records.
+          </p>
+        </div>
+
+        <div className="flex shrink-0 gap-2 text-xs font-semibold text-slate-600">
+          <span className="rounded-full bg-white px-3 py-1.5 shadow-sm ring-1 ring-slate-200">
+            {symptoms.length} symptoms
+          </span>
+          <span className="rounded-full bg-white px-3 py-1.5 shadow-sm ring-1 ring-slate-200">
+            {journal.length} notes
+          </span>
+        </div>
+      </div>
+
+      {/* Feedback messages */}
+      {errorMsg ? (
+        <div className="mt-5 flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          <AlertCircle className="h-4 w-4 shrink-0 text-claro-rose" aria-hidden />
+          {errorMsg}
+        </div>
+      ) : null}
+      {successMsg ? (
+        <div className="mt-5 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
+          {successMsg}
+        </div>
+      ) : null}
+
+      {/* Airy 3-Tab Navigation */}
+      <nav className="mt-6 flex gap-6 overflow-x-auto border-b border-slate-200 px-1" aria-label="Daily health sections">
+        {(
+          [
+            { key: "checkin", label: "Check-In" },
+            { key: "plans", label: `AI Plans (${plans.length})` },
+            { key: "history", label: `History (${symptoms.length + journal.length})` }
+          ] as Array<{ key: DailyTab; label: string }>
+        ).map((tab) => (
+          <button
+            key={tab.key}
+            type="button"
+            onClick={() => {
+              setActiveTab(tab.key);
+              setSuccessMsg("");
+              setErrorMsg("");
+            }}
+            className={cn(
+              "shrink-0 border-b-2 pb-3 text-sm font-semibold transition",
+              activeTab === tab.key
+                ? "border-claro-blue text-claro-blue"
+                : "border-transparent text-slate-500 hover:text-claro-ink"
+            )}
+          >
+            {tab.label}
           </button>
-        }
-        notice={
-          severeSymptom ? (
-            <SafetyNotice title="Consider urgent care guidance" tone="risk">
-              Severe symptoms, critical symptoms, breathing trouble, chest pain, fainting, or pain near 8-10 should be discussed with urgent care or a qualified clinician.
-            </SafetyNotice>
-          ) : (
-            <SafetyNotice title="Gentle daily tracking">
-              Daily Health helps build context for your timeline and assistant. It does not diagnose symptoms.
-            </SafetyNotice>
-          )
-        }
-      />
+        ))}
+      </nav>
 
-      <div className="mx-auto grid max-w-6xl gap-6 px-6 py-8 lg:grid-cols-[380px_minmax(0,1fr)] lg:px-8">
-        <aside className="space-y-6">
-          <DailyCheckInForm
-            painLevel={painLevel}
-            severity={severity}
-            symptom={symptom}
-            symptomNotes={symptomNotes}
-            tags={tags}
-            status={status}
-            onPainChange={setPainLevel}
-            onSeverityChange={setSeverity}
-            onSubmit={submitSymptom}
-            onSymptomChange={setSymptom}
-            onSymptomNotesChange={setSymptomNotes}
-            onTagToggle={toggleTag}
-          />
-          {status === "error" ? <InlineValidation>{message}</InlineValidation> : null}
-          {message && status === "loaded" ? <SuccessLine>{message}</SuccessLine> : null}
-        </aside>
-
-        <section className="space-y-6">
-          <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={submitJournal}>
-            <SectionHeader icon={BookOpen} title="Journal Entry" description="A short note and a few sliders are enough for useful context." />
-            <div className="mt-5 grid gap-4 md:grid-cols-2">
-              <FormField label="Title">
-                <input className={inputClass} value={journalTitle} onChange={(event) => setJournalTitle(event.target.value)} />
-              </FormField>
-              <FormField label="Sleep hours">
-                <input className={inputClass} inputMode="decimal" value={sleepHours} onChange={(event) => setSleepHours(event.target.value)} />
-              </FormField>
-              <SliderField icon={Smile} label="Mood" value={mood} onChange={setMood} />
-              <SliderField icon={AlertCircle} label="Stress" value={stress} onChange={setStress} />
-              <SliderField icon={Zap} label="Energy" value={energy} onChange={setEnergy} />
-              <div className="md:col-span-2">
-                <FormField label="Notes">
-                  <textarea className={inputClass} rows={3} value={journalNotes} onChange={(event) => setJournalNotes(event.target.value)} />
-                </FormField>
-              </div>
-            </div>
-            <button className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white disabled:opacity-70" type="submit" disabled={status === "saving"}>
-              {status === "saving" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
-              Save entry
+      {/* ---------- TAB 1: CHECK-IN ---------- */}
+      {activeTab === "checkin" ? (
+        <div className="mt-6 space-y-5">
+          {/* Clean Segmented Toggle: Symptom vs Journal */}
+          <div className="inline-flex rounded-full bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setCheckInMode("symptom")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold transition",
+                checkInMode === "symptom" ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+              )}
+            >
+              <Thermometer className="h-4 w-4" aria-hidden />
+              Log a symptom
             </button>
-          </form>
+            <button
+              type="button"
+              onClick={() => setCheckInMode("journal")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold transition",
+                checkInMode === "journal" ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+              )}
+            >
+              <BookOpen className="h-4 w-4" aria-hidden />
+              Daily journal
+            </button>
+          </div>
 
-          <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-            <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-              <SectionHeader icon={Search} title="History" description="Search journal entries and scan recent symptom safety notes." />
-              <div className="flex gap-2">
-                <input className={`${inputClass} md:w-64`} placeholder="Search journal" value={search} onChange={(event) => setSearch(event.target.value)} />
-                <button className="inline-flex min-h-11 items-center rounded-md border border-slate-300 px-3 text-sm font-semibold text-slate-700" type="button" onClick={loadHistory}>
-                  Search
+          {checkInMode === "symptom" ? (
+            <form className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-7" onSubmit={submitSymptom}>
+              {severeSymptom ? (
+                <div className="mb-5 flex items-start gap-2.5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-claro-critical" aria-hidden />
+                  <span>
+                    <strong>Severe symptom alert:</strong> Breathing trouble, chest pain, fainting, or high pain (8–10) should be reviewed by a clinician or urgent care right away.
+                  </span>
+                </div>
+              ) : null}
+
+              <div className="space-y-5">
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-600">Quick pick</p>
+                  <div className="flex flex-wrap gap-2">
+                    {SYMPTOM_CHIPS.map((chip) => (
+                      <button
+                        key={chip}
+                        type="button"
+                        onClick={() => setSymptom(chip)}
+                        className={cn(
+                          "rounded-full px-3.5 py-1.5 text-sm font-medium transition",
+                          symptom === chip
+                            ? "bg-claro-blue text-white shadow-sm"
+                            : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                        )}
+                      >
+                        {chip}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  Symptom
+                  <input
+                    className={`${inputClass} mt-1.5`}
+                    placeholder="Or type any symptom..."
+                    value={symptom}
+                    onChange={(e) => setSymptom(e.target.value)}
+                  />
+                </label>
+
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-600">How strong is it?</p>
+                  <div className="flex flex-wrap gap-2">
+                    {SEVERITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setSeverity(opt.value)}
+                        className={cn(
+                          "rounded-full px-4 py-1.5 text-xs font-semibold transition",
+                          severity === opt.value
+                            ? opt.active
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <RangeSlider icon={Thermometer} label="Pain level" min={0} max={10} value={painLevel} onChange={setPainLevel} />
+
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-600">Possible triggers (optional)</p>
+                  <div className="flex flex-wrap gap-2">
+                    {TAG_CHIPS.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => toggleTag(tag)}
+                        className={cn(
+                          "rounded-full px-3 py-1 text-xs font-semibold capitalize transition",
+                          tags.includes(tag)
+                            ? "bg-emerald-600 text-white"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        )}
+                      >
+                        {tag}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  Notes (optional)
+                  <textarea
+                    className={`${inputClass} mt-1.5`}
+                    rows={2}
+                    placeholder="When did it start? Anything that helped or worsened it?"
+                    value={symptomNotes}
+                    onChange={(e) => setSymptomNotes(e.target.value)}
+                  />
+                </label>
+
+                <button
+                  className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-6 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+                  type="submit"
+                  disabled={saving}
+                >
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
+                  {saving ? "Saving..." : "Save symptom"}
                 </button>
               </div>
-            </div>
-            <div className="mt-5 grid gap-4 lg:grid-cols-2">
-              <HistoryPanel
-                title="Symptoms"
-                items={symptoms.map((item) => ({
-                  key: item.id,
-                  title: `${item.symptom} · ${item.severity}`,
-                  body: item.notes || item.safety_notes.join(" ") || "No notes added.",
-                  meta: new Date(item.started_at).toLocaleString(),
-                  flagged: item.doctor_consultation_recommended
-                }))}
-              />
-              <HistoryPanel
-                title="Journal"
-                items={journal.map((item) => ({
-                  key: item.id,
-                  title: item.title || item.entry_date,
-                  body: item.notes || "No notes added.",
-                  meta: `Mood ${item.mood ?? "n/a"} · Stress ${item.stress ?? "n/a"} · Sleep ${item.sleep_hours ?? "n/a"}`,
-                  flagged: false
-                }))}
-              />
-            </div>
-          </section>
+            </form>
+          ) : (
+            <form className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-7" onSubmit={submitJournal}>
+              <div className="space-y-5">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="block text-xs font-semibold text-slate-600">
+                    Headline (optional)
+                    <input
+                      className={`${inputClass} mt-1.5`}
+                      placeholder="e.g. Good energy after morning walk"
+                      value={journalTitle}
+                      onChange={(e) => setJournalTitle(e.target.value)}
+                    />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-600">
+                    Sleep last night (hours)
+                    <input
+                      className={`${inputClass} mt-1.5`}
+                      inputMode="decimal"
+                      placeholder="e.g. 7.5"
+                      value={sleepHours}
+                      onChange={(e) => setSleepHours(e.target.value)}
+                    />
+                  </label>
+                </div>
 
-          <LifestylePlanPanel
-            activeTab={planTab}
-            plans={filteredPlans}
-            status={status}
-            onGenerate={generatePlan}
-            onTabChange={setPlanTab}
-          />
-        </section>
-      </div>
-    </main>
-  );
-}
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <RangeSlider icon={Smile} label="Mood" min={1} max={10} value={mood} onChange={setMood} />
+                  <RangeSlider icon={AlertCircle} label="Stress" min={1} max={10} value={stress} onChange={setStress} />
+                  <RangeSlider icon={Zap} label="Energy" min={1} max={10} value={energy} onChange={setEnergy} />
+                </div>
 
-function DailyCheckInForm({
-  painLevel,
-  severity,
-  symptom,
-  symptomNotes,
-  tags,
-  status,
-  onPainChange,
-  onSeverityChange,
-  onSubmit,
-  onSymptomChange,
-  onSymptomNotesChange,
-  onTagToggle
-}: {
-  painLevel: number;
-  severity: string;
-  symptom: string;
-  symptomNotes: string;
-  tags: string[];
-  status: string;
-  onPainChange: (value: number) => void;
-  onSeverityChange: (value: string) => void;
-  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  onSymptomChange: (value: string) => void;
-  onSymptomNotesChange: (value: string) => void;
-  onTagToggle: (value: string) => void;
-}) {
-  return (
-    <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={onSubmit}>
-      <SectionHeader icon={Thermometer} title="Quick Check-In" description="Log a symptom in under a minute." />
-      <div className="mt-5 space-y-4">
-        <div className="flex flex-wrap gap-2">
-          {symptomChips.map((chip) => (
-            <button className={cn("min-h-10 rounded-md border px-3 text-sm font-semibold", symptom === chip ? "border-claro-blue bg-blue-50 text-claro-blue" : "border-slate-300 text-slate-700")} key={chip} type="button" onClick={() => onSymptomChange(chip)}>
-              {chip}
-            </button>
-          ))}
+                <div className="grid gap-3 rounded-2xl bg-slate-50 p-4 sm:grid-cols-4">
+                  <label className="block text-xs font-semibold text-slate-600">
+                    <span className="inline-flex items-center gap-1">
+                      <Droplets className="h-3.5 w-3.5 text-claro-blue" aria-hidden /> Water (ml)
+                    </span>
+                    <input
+                      className={`${inputClass} mt-1.5 py-2`}
+                      inputMode="numeric"
+                      placeholder="2000"
+                      value={waterMl}
+                      onChange={(e) => setWaterMl(e.target.value)}
+                    />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-600">
+                    BP top (Sys)
+                    <input
+                      className={`${inputClass} mt-1.5 py-2`}
+                      inputMode="numeric"
+                      placeholder="128"
+                      value={systolicBp}
+                      onChange={(e) => setSystolicBp(e.target.value)}
+                    />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-600">
+                    BP bottom (Dia)
+                    <input
+                      className={`${inputClass} mt-1.5 py-2`}
+                      inputMode="numeric"
+                      placeholder="82"
+                      value={diastolicBp}
+                      onChange={(e) => setDiastolicBp(e.target.value)}
+                    />
+                  </label>
+                  <label className="block text-xs font-semibold text-slate-600">
+                    Sugar (mg/dL)
+                    <input
+                      className={`${inputClass} mt-1.5 py-2`}
+                      inputMode="numeric"
+                      placeholder="104"
+                      value={bloodSugar}
+                      onChange={(e) => setBloodSugar(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  Notes (optional)
+                  <textarea
+                    className={`${inputClass} mt-1.5`}
+                    rows={2}
+                    placeholder="How did meals, sleep, or exercise go today?"
+                    value={journalNotes}
+                    onChange={(e) => setJournalNotes(e.target.value)}
+                  />
+                </label>
+
+                <button
+                  className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-6 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+                  type="submit"
+                  disabled={saving}
+                >
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
+                  {saving ? "Saving..." : "Save journal entry"}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
-        <FormField label="Symptom">
-          <input className={inputClass} value={symptom} onChange={(event) => onSymptomChange(event.target.value)} />
-        </FormField>
-        <FormField label="Severity">
-          <select className={inputClass} value={severity} onChange={(event) => onSeverityChange(event.target.value)}>
-            <option value="mild">Mild</option>
-            <option value="moderate">Moderate</option>
-            <option value="severe">Severe</option>
-            <option value="critical">Critical</option>
-          </select>
-        </FormField>
-        <SliderField icon={Thermometer} label="Pain level" min={0} value={painLevel} onChange={onPainChange} />
-        <FormField label="Notes">
-          <textarea className={inputClass} rows={3} value={symptomNotes} onChange={(event) => onSymptomNotesChange(event.target.value)} />
-        </FormField>
-        <div>
-          <p className="text-sm font-medium text-slate-700">Tags</p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {tagChips.map((tag) => (
-              <button className={cn("min-h-10 rounded-md border px-3 text-sm font-semibold", tags.includes(tag) ? "border-claro-mint bg-emerald-50 text-claro-mint" : "border-slate-300 text-slate-700")} key={tag} type="button" onClick={() => onTagToggle(tag)}>
-                {tag}
+      ) : null}
+
+      {/* ---------- TAB 2: PERSONALIZED AI PLANS ---------- */}
+      {activeTab === "plans" ? (
+        <div className="mt-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+            <div className="inline-flex rounded-full bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setPlanTab("diet")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition",
+                  planTab === "diet" ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+                )}
+              >
+                <Apple className="h-3.5 w-3.5 text-claro-mint" aria-hidden />
+                Diet
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setPlanTab("exercise")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition",
+                  planTab === "exercise" ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+                )}
+              >
+                <Dumbbell className="h-3.5 w-3.5 text-claro-blue" aria-hidden />
+                Exercise
+              </button>
+            </div>
+
+            <button
+              className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-claro-blue px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+              type="button"
+              disabled={planningType !== null}
+              onClick={() => generatePlan(planTab)}
+            >
+              {planningType === planTab ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden />
+              )}
+              {planningType === planTab
+                ? "Personalizing..."
+                : `Generate ${planTab} plan`}
+            </button>
+          </div>
+
+          {filteredPlans.length === 0 ? (
+            <div className="rounded-3xl border-2 border-dashed border-slate-200 bg-white px-6 py-14 text-center">
+              <span className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-blue-50 text-claro-blue">
+                {planTab === "diet" ? <Apple className="h-6 w-6" aria-hidden /> : <Dumbbell className="h-6 w-6" aria-hidden />}
+              </span>
+              <h2 className="mt-4 text-lg font-semibold text-claro-ink">
+                No {planTab} plan yet
+              </h2>
+              <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-500">
+                Click Generate above to create a personalized {planTab} guide tailored to your allergies, food preference, conditions, and latest lab results.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {filteredPlans.map((plan) => (
+                <article
+                  key={plan.id}
+                  className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="text-xl font-semibold text-claro-ink">{plan.title}</h2>
+                      <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-600">{plan.summary}</p>
+                    </div>
+                    <ReadAloudButton
+                      text={`${plan.title}. ${plan.summary} Recommendations: ${plan.recommendations.join(". ")}`}
+                      label="Listen"
+                    />
+                  </div>
+
+                  <div className="mt-5 grid gap-4 md:grid-cols-2">
+                    <PlanList
+                      icon={<CheckCircle2 className="h-4 w-4 text-claro-mint" aria-hidden />}
+                      title="Recommended"
+                      items={plan.recommendations}
+                      bg="bg-emerald-50/50"
+                    />
+                    <PlanList
+                      icon={<AlertCircle className="h-4 w-4 text-amber-700" aria-hidden />}
+                      title="Avoid / Be careful with"
+                      items={plan.restrictions}
+                      bg="bg-amber-50/50"
+                    />
+                    <PlanList
+                      icon={<Stethoscope className="h-4 w-4 text-claro-blue" aria-hidden />}
+                      title="Ask your doctor"
+                      items={plan.doctor_consultation_prompts}
+                      bg="bg-blue-50/50"
+                    />
+                    <PlanList
+                      icon={<ShieldAlert className="h-4 w-4 text-slate-500" aria-hidden />}
+                      title="Safety notes"
+                      items={plan.safety_notes}
+                      bg="bg-slate-50"
+                    />
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* ---------- TAB 3: HISTORY ---------- */}
+      {activeTab === "history" ? (
+        <div className="mt-6 space-y-5">
+          <label className="relative block max-w-sm">
+            <span className="sr-only">Search history</span>
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
+            <input
+              className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm outline-none focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
+              placeholder="Search symptoms or journal notes..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+
+          <div className="grid gap-5 md:grid-cols-2">
+            <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
+              <div className="flex items-center gap-2">
+                <Thermometer className="h-4 w-4 text-claro-rose" aria-hidden />
+                <h2 className="text-base font-semibold text-claro-ink">Symptoms ({filteredSymptoms.length})</h2>
+              </div>
+              <div className="mt-4 space-y-3">
+                {filteredSymptoms.length ? (
+                  filteredSymptoms.map((item) => (
+                    <article key={item.id} className="rounded-xl bg-slate-50 p-3.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="font-semibold text-claro-ink">
+                          {item.symptom}{" "}
+                          <span className="text-xs font-medium capitalize text-slate-500">· {item.severity}</span>
+                        </p>
+                        {item.doctor_consultation_recommended ? (
+                          <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
+                            Review with doctor
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {formatLocalDate(item.started_at)}
+                        {item.pain_level !== null ? ` · Pain ${item.pain_level}/10` : ""}
+                      </p>
+                      {item.notes ? <p className="mt-1.5 text-sm text-slate-700">{item.notes}</p> : null}
+                    </article>
+                  ))
+                ) : (
+                  <EmptyState title="No symptoms logged" message="Use Check-In to record how you feel." />
+                )}
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
+              <div className="flex items-center gap-2">
+                <BookOpen className="h-4 w-4 text-claro-blue" aria-hidden />
+                <h2 className="text-base font-semibold text-claro-ink">Journal ({filteredJournal.length})</h2>
+              </div>
+              <div className="mt-4 space-y-3">
+                {filteredJournal.length ? (
+                  filteredJournal.map((entry) => (
+                    <article key={entry.id} className="rounded-xl bg-slate-50 p-3.5">
+                      <p className="font-semibold text-claro-ink">{entry.title || formatLocalDate(entry.entry_date)}</p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {formatLocalDate(entry.entry_date)}
+                        {entry.mood !== null ? ` · Mood ${entry.mood}/10` : ""}
+                        {entry.sleep_hours ? ` · Sleep ${entry.sleep_hours}h` : ""}
+                        {entry.water_ml ? ` · ${entry.water_ml}ml` : ""}
+                      </p>
+                      {entry.systolic_bp && entry.diastolic_bp ? (
+                        <p className="mt-1 text-xs font-medium text-slate-600">
+                          BP {entry.systolic_bp}/{entry.diastolic_bp}
+                          {entry.blood_sugar_mg_dl ? ` · Sugar ${entry.blood_sugar_mg_dl} mg/dL` : ""}
+                        </p>
+                      ) : entry.blood_sugar_mg_dl ? (
+                        <p className="mt-1 text-xs font-medium text-slate-600">
+                          Sugar {entry.blood_sugar_mg_dl} mg/dL
+                        </p>
+                      ) : null}
+                      {entry.notes ? <p className="mt-1.5 text-sm text-slate-700">{entry.notes}</p> : null}
+                    </article>
+                  ))
+                ) : (
+                  <EmptyState title="No journal entries yet" message="Record a quick daily note in Check-In." />
+                )}
+              </div>
+            </section>
           </div>
         </div>
-        <button className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white disabled:opacity-70" type="submit" disabled={status === "saving"}>
-          {status === "saving" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
-          Log symptom
-        </button>
-      </div>
-    </form>
+      ) : null}
+    </div>
   );
 }
 
-function SliderField({
+function RangeSlider({
   icon: Icon,
   label,
-  max = 10,
-  min = 1,
-  onChange,
-  value
+  min,
+  max,
+  value,
+  onChange
 }: {
   icon: LucideIcon;
   label: string;
-  max?: number;
-  min?: number;
-  onChange: (value: number) => void;
+  min: number;
+  max: number;
   value: number;
+  onChange: (value: number) => void;
 }) {
   return (
-    <label className="block text-sm font-medium text-slate-700">
-      <span className="flex items-center gap-2">
-        <Icon className="h-4 w-4 text-claro-blue" aria-hidden />
-        {label}: {value}
+    <label className="block rounded-2xl bg-slate-50 p-3.5 text-xs font-semibold text-slate-700">
+      <span className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5">
+          <Icon className="h-3.5 w-3.5 text-claro-blue" aria-hidden />
+          {label}
+        </span>
+        <span className="rounded-full bg-white px-2 py-0.5 text-claro-ink shadow-sm">
+          {value}/{max}
+        </span>
       </span>
-      <input className="mt-3 w-full accent-claro-blue" max={max} min={min} type="range" value={value} onChange={(event) => onChange(Number(event.target.value))} />
+      <input
+        className="mt-2.5 w-full accent-claro-blue"
+        type="range"
+        min={min}
+        max={max}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
     </label>
   );
 }
 
-function HistoryPanel({
+function PlanList({
+  icon,
+  title,
   items,
-  title
+  bg
 }: {
+  icon: React.ReactNode;
   title: string;
-  items: Array<{ key: number; title: string; body: string; meta: string; flagged: boolean }>;
+  items: string[];
+  bg: string;
 }) {
   return (
-    <section>
-      <h3 className="font-semibold text-claro-ink">{title}</h3>
-      <div className="mt-3 space-y-3">
-        {items.length ? (
-          items.map((item) => (
-            <article className="rounded-md border border-claro-border p-3" key={item.key}>
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="font-semibold text-claro-ink">{item.title}</p>
-                  <p className="mt-1 text-xs font-medium uppercase tracking-wide text-slate-500">{item.meta}</p>
-                </div>
-                {item.flagged ? <StatusBadge tone="attention">care guidance</StatusBadge> : null}
-              </div>
-              <p className="mt-2 text-sm leading-6 text-slate-600">{item.body}</p>
-            </article>
-          ))
-        ) : (
-          <EmptyState title={`No ${title.toLowerCase()} loaded`} message="Refresh or add a new entry to populate this history." />
-        )}
-      </div>
-    </section>
-  );
-}
-
-function LifestylePlanPanel({
-  activeTab,
-  onGenerate,
-  onTabChange,
-  plans,
-  status
-}: {
-  activeTab: string;
-  onGenerate: (type: "diet" | "exercise") => void;
-  onTabChange: (value: string) => void;
-  plans: LifestylePlan[];
-  status: string;
-}) {
-  return (
-    <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-      <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-        <SectionHeader icon={BrainCircuit} title="Lifestyle Planning" description="Plans must show recommendations, restrictions, safety notes, and doctor prompts." />
-        <SegmentedControl
-          label="Plan type"
-          options={[
-            { value: "diet", label: "Diet" },
-            { value: "exercise", label: "Exercise" }
-          ]}
-          value={activeTab}
-          onChange={onTabChange}
-        />
-      </div>
-      <div className="mt-5 flex flex-wrap gap-3">
-        <button className="inline-flex min-h-11 items-center gap-2 rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-700 disabled:opacity-70" type="button" onClick={() => onGenerate("diet")} disabled={status === "planning"}>
-          <Apple className="h-4 w-4" aria-hidden />
-          Generate diet
-        </button>
-        <button className="inline-flex min-h-11 items-center gap-2 rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-700 disabled:opacity-70" type="button" onClick={() => onGenerate("exercise")} disabled={status === "planning"}>
-          <Dumbbell className="h-4 w-4" aria-hidden />
-          Generate exercise
-        </button>
-      </div>
-      <div className="mt-5 space-y-4">
-        {plans.length ? (
-          plans.map((plan) => <LifestylePlanCard key={plan.id} plan={plan} />)
-        ) : (
-          <EmptyState title="No plans in this tab" message="Generate a conservative lifestyle plan from your profile, reports, medicines, and daily context." />
-        )}
-      </div>
-    </section>
-  );
-}
-
-function LifestylePlanCard({ plan }: { plan: LifestylePlan }) {
-  return (
-    <article className="rounded-md border border-claro-border p-4">
+    <section className={cn("rounded-2xl p-4", bg)}>
       <div className="flex items-center gap-2">
-        {plan.plan_type === "diet" ? <Apple className="h-4 w-4 text-claro-mint" aria-hidden /> : <Dumbbell className="h-4 w-4 text-claro-blue" aria-hidden />}
-        <h3 className="font-semibold text-claro-ink">{plan.title}</h3>
-      </div>
-      <p className="mt-2 text-sm leading-6 text-slate-600">{plan.summary}</p>
-      <div className="mt-4 grid gap-3 md:grid-cols-2">
-        <ListBlock title="Recommendations" items={plan.recommendations} />
-        <ListBlock title="Restrictions" items={plan.restrictions} tone="attention" />
-        <ListBlock title="Doctor prompts" items={plan.doctor_consultation_prompts} />
-        <ListBlock title="Safety notes" items={plan.safety_notes} tone="risk" />
-      </div>
-      <p className="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">{plan.model_name} · {plan.prompt_version}</p>
-    </article>
-  );
-}
-
-function ListBlock({ items, title, tone = "neutral" }: { title: string; items: string[]; tone?: "neutral" | "attention" | "risk" }) {
-  const Icon = tone === "risk" ? ShieldAlert : tone === "attention" ? AlertCircle : Activity;
-  return (
-    <section className="rounded-md bg-claro-muted p-3">
-      <div className="flex items-center gap-2">
-        <Icon className="h-4 w-4 text-claro-blue" aria-hidden />
-        <h4 className="text-sm font-semibold text-claro-ink">{title}</h4>
+        {icon}
+        <h3 className="text-sm font-semibold text-claro-ink">{title}</h3>
       </div>
       {items.length ? (
-        <ul className="mt-2 space-y-1 text-sm leading-6 text-slate-700">
-          {items.map((item) => <li key={item}>{item}</li>)}
+        <ul className="mt-2.5 list-disc space-y-1.5 pl-5 text-sm leading-6 text-slate-700">
+          {items.map((item, idx) => (
+            <li key={idx}>{item}</li>
+          ))}
         </ul>
       ) : (
-        <p className="mt-2 text-sm text-slate-600">No items generated.</p>
+        <p className="mt-2 text-xs text-slate-500">None listed.</p>
       )}
     </section>
   );
