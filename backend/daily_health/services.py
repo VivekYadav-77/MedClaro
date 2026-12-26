@@ -361,7 +361,7 @@ def search_journal(owner, query: str):
 
 
 def update_symptom_status(symptom_log: SymptomLog, state: str, note: str = "") -> SymptomLog:
-    """Append a dated status update without erasing original symptom history."""
+    """Append a dated status update without erasing original symptom history or duplicating clicks."""
     today_label = timezone.now().strftime("%d %b")
     clean_note = note.strip()[:160]
     label_map = {
@@ -375,8 +375,11 @@ def update_symptom_status(symptom_log: SymptomLog, state: str, note: str = "") -
     if clean_note:
         entry_line += f": {clean_note}"
 
-    existing = (symptom_log.notes or "").strip()
-    symptom_log.notes = f"{existing}\n{entry_line}".strip() if existing else entry_line
+    existing_lines = [line.strip() for line in (symptom_log.notes or "").splitlines() if line.strip()]
+    # Deduplicate consecutive identical updates on the same day so double-clicks don't spam notes.
+    if not existing_lines or existing_lines[-1] != entry_line:
+        existing_lines.append(entry_line)
+        symptom_log.notes = "\n".join(existing_lines)
 
     if state == "resolved":
         symptom_log.ended_at = timezone.now()
@@ -470,18 +473,36 @@ def compute_weekly_progress(owner) -> dict:
         else:
             steady.append({**item, "direction": "steady"})
 
-    # Symptom count (lower is better)
+    # Symptom count (lower is better; treat 0 previous logs as baseline, not "worsened")
     curr_sym_count = len(curr_symptoms)
     prev_sym_count = len(prev_symptoms)
     if curr_sym_count > 0 or prev_sym_count > 0:
-        delta = curr_sym_count - prev_sym_count
-        sym_item = {"metric": "Symptoms logged", "previous": prev_sym_count, "current": curr_sym_count, "delta": delta, "unit": "logs"}
-        if prev_sym_count > 0 and delta < 0:
-            improved.append({**sym_item, "direction": "improved"})
-        elif delta > 0:
-            needs_attention.append({**sym_item, "direction": "worsened"})
+        if prev_sym_count == 0:
+            steady.append(
+                {
+                    "metric": "Symptoms logged",
+                    "previous": None,
+                    "current": curr_sym_count,
+                    "delta": None,
+                    "unit": "logs",
+                    "direction": "baseline",
+                }
+            )
         else:
-            steady.append({**sym_item, "direction": "steady"})
+            delta = curr_sym_count - prev_sym_count
+            sym_item = {
+                "metric": "Symptoms logged",
+                "previous": prev_sym_count,
+                "current": curr_sym_count,
+                "delta": delta,
+                "unit": "logs",
+            }
+            if delta < 0:
+                improved.append({**sym_item, "direction": "improved"})
+            elif delta > 0:
+                needs_attention.append({**sym_item, "direction": "worsened"})
+            else:
+                steady.append({**sym_item, "direction": "steady"})
 
     # User subjective feeling tags from JournalEntry.tags (e.g. "feeling:better")
     feelings = []

@@ -12,12 +12,14 @@ import {
   Dumbbell,
   Loader2,
   Plus,
+  RotateCcw,
   Search,
   ShieldAlert,
   Smile,
   Sparkles,
   Stethoscope,
   Thermometer,
+  Trash2,
   Zap
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -27,6 +29,13 @@ import { apiGet, apiJson } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
+type SymptomStatusItem = {
+  date: string;
+  state: string;
+  label: string;
+  note: string;
+};
+
 type SymptomLog = {
   id: number;
   symptom: string;
@@ -35,6 +44,9 @@ type SymptomLog = {
   started_at: string;
   ended_at: string | null;
   is_resolved?: boolean;
+  current_state?: string;
+  clean_notes?: string;
+  status_history?: SymptomStatusItem[];
   age_days?: number;
   needs_followup?: boolean;
   triggers: string[];
@@ -140,6 +152,7 @@ export default function DailyHealthPage() {
 
   // History & Plans
   const [search, setSearch] = useState("");
+  const [symptomFilter, setSymptomFilter] = useState<"all" | "ongoing" | "resolved">("all");
   const [planTab, setPlanTab] = useState<"diet" | "exercise">("diet");
   const [symptoms, setSymptoms] = useState<SymptomLog[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
@@ -169,11 +182,16 @@ export default function DailyHealthPage() {
 
   const filteredSymptoms = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return symptoms;
-    return symptoms.filter((s) =>
-      [s.symptom, s.notes, s.severity, ...s.triggers].join(" ").toLowerCase().includes(q)
-    );
-  }, [symptoms, search]);
+    return symptoms.filter((s) => {
+      const matchesFilter =
+        symptomFilter === "all" ||
+        (symptomFilter === "ongoing" && !s.is_resolved) ||
+        (symptomFilter === "resolved" && Boolean(s.is_resolved));
+      const matchesQ =
+        !q || [s.symptom, s.notes, s.severity, ...s.triggers].join(" ").toLowerCase().includes(q);
+      return matchesFilter && matchesQ;
+    });
+  }, [symptoms, search, symptomFilter]);
 
   useEffect(() => {
     if (!isReady) return;
@@ -336,6 +354,30 @@ export default function DailyHealthPage() {
       setErrorMsg("Could not update symptom status. Please try again.");
     } finally {
       setUpdatingSymptomId(null);
+    }
+  }
+
+  async function deleteSymptom(id: number) {
+    try {
+      await apiJson<null>(`/daily-health/symptoms/${id}/`, { method: "DELETE", token });
+      setSymptoms((curr) => curr.filter((s) => s.id !== id));
+      const refreshedProgress = await apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null);
+      if (refreshedProgress) setWeeklyProgress(refreshedProgress);
+      setSuccessMsg("Symptom removed.");
+    } catch {
+      setErrorMsg("Could not delete symptom entry.");
+    }
+  }
+
+  async function deleteJournal(id: number) {
+    try {
+      await apiJson<null>(`/daily-health/journal/${id}/`, { method: "DELETE", token });
+      setJournal((curr) => curr.filter((j) => j.id !== id));
+      const refreshedProgress = await apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null);
+      if (refreshedProgress) setWeeklyProgress(refreshedProgress);
+      setSuccessMsg("Journal entry removed.");
+    } catch {
+      setErrorMsg("Could not delete journal entry.");
     }
   }
 
@@ -837,16 +879,33 @@ export default function DailyHealthPage() {
       {/* ---------- TAB 3: HISTORY ---------- */}
       {activeTab === "history" ? (
         <div className="mt-6 space-y-5">
-          <label className="relative block max-w-sm">
-            <span className="sr-only">Search history</span>
-            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
-            <input
-              className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm outline-none focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
-              placeholder="Search symptoms or journal notes..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="relative block w-full max-w-sm">
+              <span className="sr-only">Search history</span>
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
+              <input
+                className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm outline-none focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
+                placeholder="Search symptoms or journal notes..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </label>
+            <div className="inline-flex rounded-full bg-slate-100 p-1">
+              {(["all", "ongoing", "resolved"] as const).map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => setSymptomFilter(opt)}
+                  className={cn(
+                    "rounded-full px-3 py-1 text-xs font-semibold capitalize transition",
+                    symptomFilter === opt ? "bg-white text-claro-ink shadow-sm" : "text-slate-600"
+                  )}
+                >
+                  {opt}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div className="grid gap-5 md:grid-cols-2">
             <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
@@ -856,57 +915,123 @@ export default function DailyHealthPage() {
               </div>
               <div className="mt-4 space-y-3">
                 {filteredSymptoms.length ? (
-                  filteredSymptoms.map((item) => (
-                    <article key={item.id} className="rounded-xl bg-slate-50 p-3.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="font-semibold text-claro-ink">
-                          {item.symptom}{" "}
-                          <span className="text-xs font-medium capitalize text-slate-500">· {item.severity}</span>
-                        </p>
-                        <div className="flex flex-wrap items-center gap-1">
-                          {item.is_resolved ? (
-                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
-                              Resolved
-                            </span>
-                          ) : item.doctor_consultation_recommended ? (
-                            <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
-                              Review with doctor
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {formatLocalDate(item.started_at)}
-                        {item.pain_level !== null ? ` · Pain ${item.pain_level}/10` : ""}
-                        {item.needs_followup ? " · Still ongoing?" : ""}
-                      </p>
-                      {item.notes ? (
-                        <p className="mt-1.5 whitespace-pre-line text-sm text-slate-700">{item.notes}</p>
-                      ) : null}
-                      {!item.is_resolved ? (
-                        <div className="mt-3 flex flex-wrap gap-1.5">
-                          {(["improving", "worsening", "severe", "resolved"] as const).map((state) => (
+                  filteredSymptoms.map((item) => {
+                    const activeState = item.current_state || (item.is_resolved ? "resolved" : "ongoing");
+                    const cleanNotes = item.clean_notes ?? item.notes;
+                    const history = item.status_history ?? [];
+                    return (
+                      <article key={item.id} className="rounded-2xl border border-slate-200/70 bg-slate-50/70 p-4">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="font-semibold text-claro-ink">
+                                {item.symptom}
+                              </p>
+                              <span className="text-xs font-medium capitalize text-slate-500">
+                                {item.severity}
+                              </span>
+                              {activeState === "improving" ? (
+                                <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-claro-blue">
+                                  Improving
+                                </span>
+                              ) : activeState === "worsening" ? (
+                                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                                  Getting worse
+                                </span>
+                              ) : activeState === "resolved" ? (
+                                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  Resolved
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="mt-1 text-xs text-slate-500">
+                              {formatLocalDate(item.started_at)}
+                              {item.pain_level !== null ? ` · Pain ${item.pain_level}/10` : ""}
+                              {item.needs_followup ? " · Still ongoing?" : ""}
+                            </p>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {item.doctor_consultation_recommended && !item.is_resolved ? (
+                              <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
+                                Review with doctor
+                              </span>
+                            ) : null}
                             <button
-                              key={state}
+                              type="button"
+                              aria-label={`Delete ${item.symptom}`}
+                              title="Delete entry"
+                              onClick={() => deleteSymptom(item.id)}
+                              className="grid h-7 w-7 place-items-center rounded-lg text-slate-400 transition hover:bg-rose-50 hover:text-claro-rose"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                            </button>
+                          </div>
+                        </div>
+
+                        {cleanNotes ? (
+                          <p className="mt-2 text-sm leading-6 text-slate-700">{cleanNotes}</p>
+                        ) : null}
+
+                        {history.length > 0 ? (
+                          <details className="mt-2 text-[11px] text-slate-500">
+                            <summary className="cursor-pointer font-medium hover:text-slate-700">
+                              Status updates ({history.length})
+                            </summary>
+                            <ul className="mt-1.5 space-y-1 border-l-2 border-slate-200 pl-3">
+                              {history.map((h, i) => (
+                                <li key={i}>
+                                  <span className="font-semibold text-slate-600">{h.date}:</span> {h.label}
+                                  {h.note ? ` — ${h.note}` : ""}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        ) : null}
+
+                        {!item.is_resolved ? (
+                          <div className="mt-3 flex flex-wrap gap-1.5">
+                            {(
+                              [
+                                { key: "improving", label: "Improving", activeCls: "border-claro-blue bg-claro-blue text-white", idleCls: "border-slate-200 bg-white text-slate-600 hover:bg-blue-50" },
+                                { key: "worsening", label: "Worse", activeCls: "border-amber-600 bg-amber-600 text-white", idleCls: "border-slate-200 bg-white text-slate-600 hover:bg-amber-50" },
+                                { key: "severe", label: "Severe", activeCls: "border-rose-600 bg-rose-600 text-white", idleCls: "border-rose-200 bg-white text-rose-700 hover:bg-rose-50" },
+                                { key: "resolved", label: "Resolved", activeCls: "border-emerald-600 bg-emerald-600 text-white", idleCls: "border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50" }
+                              ] as const
+                            ).map((btn) => {
+                              const isCurrent = activeState === btn.key;
+                              return (
+                                <button
+                                  key={btn.key}
+                                  type="button"
+                                  disabled={updatingSymptomId === item.id || isCurrent}
+                                  onClick={() => updateSymptomState(item.id, btn.key)}
+                                  className={cn(
+                                    "rounded-full border px-3 py-1 text-[11px] font-semibold transition disabled:cursor-default",
+                                    isCurrent ? btn.activeCls : btn.idleCls
+                                  )}
+                                >
+                                  {isCurrent ? `✓ ${btn.label}` : btn.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="mt-3">
+                            <button
                               type="button"
                               disabled={updatingSymptomId === item.id}
-                              onClick={() => updateSymptomState(item.id, state)}
-                              className={cn(
-                                "rounded-full border px-2.5 py-1 text-[11px] font-semibold capitalize transition",
-                                state === "resolved"
-                                  ? "border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50"
-                                  : state === "severe"
-                                    ? "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
-                                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                              )}
+                              onClick={() => updateSymptomState(item.id, "ongoing")}
+                              className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
                             >
-                              {state === "worsening" ? "Worse" : state}
+                              <RotateCcw className="h-3 w-3" aria-hidden />
+                              Reopen
                             </button>
-                          ))}
-                        </div>
-                      ) : null}
-                    </article>
-                  ))
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })
                 ) : (
                   <EmptyState title="No symptoms logged" message="Use Check-In to record how you feel." />
                 )}
@@ -921,12 +1046,23 @@ export default function DailyHealthPage() {
               <div className="mt-4 space-y-3">
                 {filteredJournal.length ? (
                   filteredJournal.map((entry) => (
-                    <article key={entry.id} className="rounded-xl bg-slate-50 p-3.5">
-                      <p className="font-semibold text-claro-ink">{entry.title || formatLocalDate(entry.entry_date)}</p>
+                    <article key={entry.id} className="rounded-2xl border border-slate-200/70 bg-slate-50/70 p-4">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="font-semibold text-claro-ink">{entry.title || formatLocalDate(entry.entry_date)}</p>
+                        <button
+                          type="button"
+                          aria-label={`Delete ${entry.title || "journal entry"}`}
+                          title="Delete entry"
+                          onClick={() => deleteJournal(entry.id)}
+                          className="grid h-7 w-7 shrink-0 place-items-center rounded-lg text-slate-400 transition hover:bg-rose-50 hover:text-claro-rose"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                        </button>
+                      </div>
                       <p className="mt-1 text-xs text-slate-500">
                         {formatLocalDate(entry.entry_date)}
                         {entry.mood !== null ? ` · Mood ${entry.mood}/10` : ""}
-                        {entry.sleep_hours ? ` · Sleep ${entry.sleep_hours}h` : ""}
+                        {entry.sleep_hours ? ` · Sleep ${formatHours(entry.sleep_hours)}` : ""}
                         {entry.water_ml ? ` · ${entry.water_ml}ml` : ""}
                       </p>
                       {entry.systolic_bp && entry.diastolic_bp ? (
@@ -939,7 +1075,7 @@ export default function DailyHealthPage() {
                           Sugar {entry.blood_sugar_mg_dl} mg/dL
                         </p>
                       ) : null}
-                      {entry.notes ? <p className="mt-1.5 text-sm text-slate-700">{entry.notes}</p> : null}
+                      {entry.notes ? <p className="mt-1.5 text-sm leading-6 text-slate-700">{entry.notes}</p> : null}
                     </article>
                   ))
                 ) : (
@@ -952,6 +1088,12 @@ export default function DailyHealthPage() {
       ) : null}
     </div>
   );
+}
+
+function formatHours(value: string) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return `${value}h`;
+  return `${Number(n.toFixed(1))}h`;
 }
 
 function WeeklyProgressCard({ progress }: { progress: WeeklyProgress }) {
@@ -970,22 +1112,28 @@ function WeeklyProgressCard({ progress }: { progress: WeeklyProgress }) {
 
       {hasComparisons ? (
         <div className="mt-3 flex flex-wrap gap-2">
-          {progress.improved.map((item) => (
-            <span
-              key={item.metric}
-              className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800"
-            >
-              ↑ {item.metric}: {item.previous} → {item.current} {item.unit}
-            </span>
-          ))}
-          {progress.needs_attention.map((item) => (
-            <span
-              key={item.metric}
-              className="rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
-            >
-              ↓ {item.metric}: {item.previous} → {item.current} {item.unit}
-            </span>
-          ))}
+          {progress.improved.map((item) => {
+            const wentUp = (item.delta ?? 0) > 0;
+            return (
+              <span
+                key={item.metric}
+                className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800"
+              >
+                {wentUp ? "▲" : "▼"} {item.metric}: {item.previous} → {item.current} {item.unit}
+              </span>
+            );
+          })}
+          {progress.needs_attention.map((item) => {
+            const wentUp = (item.delta ?? 0) > 0;
+            return (
+              <span
+                key={item.metric}
+                className="rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+              >
+                {wentUp ? "▲" : "▼"} {item.metric}: {item.previous} → {item.current} {item.unit}
+              </span>
+            );
+          })}
         </div>
       ) : (
         <p className="mt-2 text-xs text-slate-500">

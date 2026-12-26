@@ -1,3 +1,5 @@
+import re
+
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -10,10 +12,41 @@ from .services import (
 )
 
 
+STATUS_LINE_RE = re.compile(r"^\[(\d{1,2}\s+[A-Za-z]{3})\]\s+([^:]+?)(?::\s*(.*))?$")
+STATUS_LABEL_TO_KEY = {
+    "ongoing": "ongoing",
+    "improving": "improving",
+    "getting worse": "worsening",
+    "marked severe": "severe",
+    "resolved": "resolved",
+}
+
+
+def _parse_symptom_notes(raw_notes: str):
+    clean_lines = []
+    history = []
+    for raw in (raw_notes or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        match = STATUS_LINE_RE.match(line)
+        if match:
+            date_lbl, status_lbl, extra = match.groups()
+            key = STATUS_LABEL_TO_KEY.get(status_lbl.strip().lower())
+            if key:
+                history.append({"date": date_lbl, "state": key, "label": status_lbl.strip(), "note": (extra or "").strip()})
+                continue
+        clean_lines.append(line)
+    return "\n".join(clean_lines), history
+
+
 class SymptomLogSerializer(serializers.ModelSerializer):
     is_resolved = serializers.SerializerMethodField()
     age_days = serializers.SerializerMethodField()
     needs_followup = serializers.SerializerMethodField()
+    current_state = serializers.SerializerMethodField()
+    clean_notes = serializers.SerializerMethodField()
+    status_history = serializers.SerializerMethodField()
 
     class Meta:
         model = SymptomLog
@@ -25,6 +58,9 @@ class SymptomLogSerializer(serializers.ModelSerializer):
             "started_at",
             "ended_at",
             "is_resolved",
+            "current_state",
+            "clean_notes",
+            "status_history",
             "age_days",
             "needs_followup",
             "triggers",
@@ -37,6 +73,9 @@ class SymptomLogSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "is_resolved",
+            "current_state",
+            "clean_notes",
+            "status_history",
             "age_days",
             "needs_followup",
             "doctor_consultation_recommended",
@@ -47,6 +86,22 @@ class SymptomLogSerializer(serializers.ModelSerializer):
 
     def get_is_resolved(self, obj):
         return obj.ended_at is not None
+
+    def get_current_state(self, obj):
+        if obj.ended_at is not None:
+            return "resolved"
+        _clean, history = _parse_symptom_notes(obj.notes)
+        if history:
+            return history[-1]["state"]
+        return "ongoing"
+
+    def get_clean_notes(self, obj):
+        clean, _history = _parse_symptom_notes(obj.notes)
+        return clean
+
+    def get_status_history(self, obj):
+        _clean, history = _parse_symptom_notes(obj.notes)
+        return history
 
     def get_age_days(self, obj):
         return max(0, (timezone.now().date() - obj.started_at.date()).days)
