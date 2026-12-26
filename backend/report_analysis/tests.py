@@ -230,3 +230,26 @@ class ReportAnalysisApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["status"], ReportAnalysis.ProcessingStatus.COMPLETED)
         self.assertIn("health_score", response.data)
+
+    @patch("report_analysis.services.generate_structured")
+    def test_report_lifecycle_override_preserves_original_facts(self, mock_generate):
+        mock_generate.return_value = (_sample_extraction(), "gemini-3.1-flash-lite")
+
+        created = self.client.post(
+            "/api/v1/report-analyses/",
+            {"document_id": self.document.id},
+            format="json",
+        )
+        analysis_id = created.data["id"]
+
+        response = self.client.post(
+            f"/api/v1/report-analyses/{analysis_id}/lifecycle/",
+            {"status": "superseded", "reason": "Have newer lab report"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["effective_status"], "superseded")
+        self.assertEqual(response.data["user_lifecycle"]["reason"], "Have newer lab report")
+        self.assertEqual(response.data["system_freshness"], "current")
+        self.assertEqual(len(response.data["biomarkers"]), 3)

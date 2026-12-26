@@ -80,6 +80,8 @@ type Medication = {
   alcohol_warning: string;
   driving_warning: string;
   pregnancy_breastfeeding_note: string;
+  user_status?: string;
+  user_reason?: string;
   schedules: MedicationSchedule[];
   warnings: MedicationWarning[];
 };
@@ -109,6 +111,9 @@ type PrescriptionAnalysis = {
   prescription_date: string | null;
   expiry_date: string | null;
   is_expired: boolean;
+  user_lifecycle?: { status: string; reason?: string; updated_at?: string } | null;
+  effective_status?: string;
+  mismatch_flags?: string[];
   summary: string;
   warnings: string[];
   safety_review_required: boolean;
@@ -157,6 +162,8 @@ export default function PrescriptionsPage() {
   const [isDraggingPage, setIsDraggingPage] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [updatingLifecycle, setUpdatingLifecycle] = useState(false);
+  const [updatingMedId, setUpdatingMedId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
   const [loading, setLoading] = useState(true);
@@ -347,6 +354,50 @@ export default function PrescriptionsPage() {
       setErrorMsg(detail || "We could not read this prescription. Try a clearer PDF or photo.");
     } finally {
       setAnalyzingDocId(null);
+    }
+  }
+
+  async function updateRxLifecycle(analysisId: number, statusValue: string, reason = "") {
+    setUpdatingLifecycle(true);
+    setErrorMsg("");
+    try {
+      const updated = await apiJson<PrescriptionAnalysis>(`/prescriptions/analyses/${analysisId}/lifecycle/`, {
+        method: "POST",
+        token,
+        body: { status: statusValue, reason }
+      });
+      const freshMeds = await apiGet<Medication[]>("/prescriptions/medications/", token);
+      setAnalyses((curr) => curr.map((a) => (a.id === updated.id ? updated : a)));
+      setAllMedications(freshMeds);
+      setSuccessMsg(`Prescription status updated to ${statusValue.replaceAll("_", " ")}.`);
+    } catch {
+      setErrorMsg("Could not update prescription status. Please try again.");
+    } finally {
+      setUpdatingLifecycle(false);
+    }
+  }
+
+  async function updateMedicationStatus(medId: number, statusValue: string, reason = "") {
+    setUpdatingMedId(medId);
+    setErrorMsg("");
+    try {
+      const updated = await apiJson<Medication>(`/prescriptions/medications/${medId}/status/`, {
+        method: "POST",
+        token,
+        body: { status: statusValue, reason }
+      });
+      setAllMedications((curr) => curr.map((m) => (m.id === updated.id ? updated : m)));
+      setAnalyses((curr) =>
+        curr.map((rx) => ({
+          ...rx,
+          medications: rx.medications.map((m) => (m.id === updated.id ? updated : m))
+        }))
+      );
+      setSuccessMsg(`Marked ${updated.brand_name} as ${statusValue}.`);
+    } catch {
+      setErrorMsg("Could not update medicine status. Please try again.");
+    } finally {
+      setUpdatingMedId(null);
     }
   }
 
@@ -748,21 +799,44 @@ export default function PrescriptionsPage() {
 
           {/* Warm Hero Summary Card */}
           <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={cn(
-                  "rounded-full px-2.5 py-1 text-xs font-semibold",
-                  selected.is_expired ? "bg-amber-50 text-amber-800" : "bg-emerald-50 text-emerald-700"
-                )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={cn(
+                    "rounded-full px-2.5 py-1 text-xs font-semibold",
+                    selected.is_expired ? "bg-amber-50 text-amber-800" : "bg-emerald-50 text-emerald-700"
+                  )}
+                >
+                  {selected.is_expired ? "Older than 30 days" : "Within 30 days"}
+                </span>
+                <span className="text-xs text-slate-500">
+                  {selected.prescribed_by || "Doctor not listed"} · {formatLocalDate(selected.prescription_date)}
+                </span>
+              </div>
+
+              <select
+                className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700 outline-none focus:border-claro-blue"
+                value={selected.user_lifecycle?.status ?? (selected.is_expired ? "completed" : "active")}
+                disabled={updatingLifecycle}
+                aria-label="Prescription real-world status"
+                onChange={(e) => updateRxLifecycle(selected.id, e.target.value)}
               >
-                {selected.is_expired ? "Older than 30 days" : "Active prescription"}
-              </span>
-              <span className="text-xs text-slate-500">
-                {selected.prescribed_by || "Doctor not listed"} · {formatLocalDate(selected.prescription_date)}
-              </span>
+                <option value="active">Taking now</option>
+                <option value="ongoing_renewed">Ongoing (doctor renewed)</option>
+                <option value="paused">Paused</option>
+                <option value="completed">Finished course</option>
+                <option value="stopped">Stopped by doctor</option>
+              </select>
             </div>
 
-            <h1 className="mt-2 text-2xl font-semibold tracking-tight text-claro-ink sm:text-3xl">
+            {selected.mismatch_flags?.includes("taking_expired_rx") ? (
+              <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden />
+                Marked as currently taking, but dated over 30 days ago — confirm refill with your doctor.
+              </div>
+            ) : null}
+
+            <h1 className="mt-2.5 text-2xl font-semibold tracking-tight text-claro-ink sm:text-3xl">
               {selected.document_title}
             </h1>
             <p className="mt-3 text-base leading-7 text-slate-600">{selected.summary}</p>
@@ -945,6 +1019,8 @@ export default function PrescriptionsPage() {
                     key={med.id}
                     medication={med}
                     highlighted={highlightedMedId === med.id}
+                    updating={updatingMedId === med.id}
+                    onStatusChange={(nextStatus, reason) => updateMedicationStatus(med.id, nextStatus, reason)}
                   />
                 ))}
               </div>
@@ -1011,10 +1087,14 @@ function MiniInfoTile({ label, value }: { label: string; value: string }) {
 
 function CalmMedicineCard({
   medication,
-  highlighted
+  highlighted,
+  updating,
+  onStatusChange
 }: {
   medication: Medication;
   highlighted?: boolean;
+  updating?: boolean;
+  onStatusChange: (status: string, reason?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const schedule = medication.schedules[0];
@@ -1022,6 +1102,7 @@ function CalmMedicineCard({
   const duration = schedule?.notification_plan?.duration;
   const missedNote = schedule?.notification_plan?.missed_dose_note;
   const severeWarnings = medication.warnings.filter((w) => severityRank(w.severity) >= 4);
+  const currentStatus = medication.user_status || schedule?.reminder_status || "active";
 
   return (
     <article
@@ -1045,7 +1126,26 @@ function CalmMedicineCard({
             Generic: {medication.active_ingredient}
           </p>
         </div>
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <select
+            className={cn(
+              "rounded-full border px-2.5 py-1 text-xs font-semibold outline-none transition",
+              currentStatus === "completed" || currentStatus === "stopped"
+                ? "border-slate-200 bg-slate-100 text-slate-600"
+                : currentStatus === "paused"
+                  ? "border-amber-200 bg-amber-50 text-amber-800"
+                  : "border-emerald-200 bg-emerald-50 text-emerald-700"
+            )}
+            value={currentStatus === "planned" ? "active" : currentStatus}
+            disabled={updating}
+            aria-label={`Status for ${medication.brand_name}`}
+            onChange={(e) => onStatusChange(e.target.value, e.target.value === "stopped" ? "Stopped by user" : "")}
+          >
+            <option value="active">Taking</option>
+            <option value="paused">Paused</option>
+            <option value="completed">Finished</option>
+            <option value="stopped">Stopped</option>
+          </select>
           {foodLabel ? (
             <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-claro-blue">
               {foodLabel}

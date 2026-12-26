@@ -61,7 +61,11 @@ type ReportAnalysis = {
   id: number;
   document: number;
   document_title: string;
+  source_date?: string | null;
   status: string;
+  system_freshness?: string;
+  user_lifecycle?: { status: string; reason?: string; updated_at?: string } | null;
+  effective_status?: string;
   health_score: number;
   health_status: string;
   key_findings: string[];
@@ -117,6 +121,7 @@ export default function ReportsPage() {
   const [isDraggingPage, setIsDraggingPage] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [updatingLifecycle, setUpdatingLifecycle] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
   const [loading, setLoading] = useState(true);
@@ -307,6 +312,30 @@ export default function ReportsPage() {
       setErrorMsg(detail || "We could not read this report. Try a clearer PDF or photo.");
     } finally {
       setAnalyzingDocId(null);
+    }
+  }
+
+  async function updateReportLifecycle(analysisId: number, newStatus: string) {
+    setUpdatingLifecycle(true);
+    setErrorMsg("");
+    try {
+      const updated = await apiJson<ReportAnalysis>(`/report-analyses/${analysisId}/lifecycle/`, {
+        method: "POST",
+        token,
+        body: { status: newStatus }
+      });
+      setAnalyses((curr) => curr.map((a) => (a.id === updated.id ? updated : a)));
+      setSuccessMsg(
+        newStatus === "current"
+          ? "Report marked as current."
+          : newStatus === "superseded"
+            ? "Marked as replaced by a newer report (kept for trend charts)."
+            : "Report archived (kept in trend history)."
+      );
+    } catch {
+      setErrorMsg("Could not update report status. Please try again.");
+    } finally {
+      setUpdatingLifecycle(false);
     }
   }
 
@@ -739,10 +768,38 @@ export default function ReportsPage() {
           <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8">
             <div className="flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1">
-                <p className="text-sm text-slate-500">
-                  {selected.document_title}
-                  {selected.completed_at ? ` · ${formatLocalDate(selected.completed_at)}` : ""}
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm text-slate-500">
+                    {selected.document_title}
+                    {selected.completed_at ? ` · ${formatLocalDate(selected.completed_at)}` : ""}
+                  </p>
+                  <select
+                    className={cn(
+                      "rounded-full border px-2.5 py-0.5 text-[11px] font-semibold outline-none transition print:hidden",
+                      selected.effective_status === "superseded" || selected.effective_status === "archived"
+                        ? "border-slate-300 bg-slate-100 text-slate-600"
+                        : selected.effective_status === "recheck_due"
+                          ? "border-amber-200 bg-amber-50 text-amber-800"
+                          : selected.effective_status === "historical"
+                            ? "border-slate-200 bg-slate-100 text-slate-600"
+                            : "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    )}
+                    value={selected.user_lifecycle?.status ?? "current"}
+                    disabled={updatingLifecycle}
+                    aria-label="Report lifecycle status"
+                    onChange={(e) => updateReportLifecycle(selected.id, e.target.value)}
+                  >
+                    <option value="current">
+                      {selected.system_freshness === "recheck_due"
+                        ? "Recheck due (90d+)"
+                        : selected.system_freshness === "historical"
+                          ? "Historical (>6m)"
+                          : "Current report"}
+                    </option>
+                    <option value="superseded">Replaced by newer</option>
+                    <option value="archived">Archived</option>
+                  </select>
+                </div>
                 <h1 className="mt-1.5 text-2xl font-semibold tracking-tight text-claro-ink sm:text-3xl">
                   {headline}
                 </h1>

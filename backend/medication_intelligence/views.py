@@ -1,3 +1,4 @@
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -6,12 +7,28 @@ from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
 from ai_services.gemini_client import GeminiServiceError
 
-from .models import Medication, PrescriptionAnalysis
+from .models import Medication, MedicationSchedule, PrescriptionAnalysis
 from .serializers import (
     MedicationSerializer,
     PrescriptionAnalysisCreateSerializer,
     PrescriptionAnalysisSerializer,
 )
+
+
+RX_LIFECYCLE_TO_REMINDER = {
+    "active": MedicationSchedule.ReminderStatus.ACTIVE,
+    "ongoing_renewed": MedicationSchedule.ReminderStatus.ACTIVE,
+    "paused": MedicationSchedule.ReminderStatus.PAUSED,
+    "completed": MedicationSchedule.ReminderStatus.COMPLETED,
+    "stopped": MedicationSchedule.ReminderStatus.COMPLETED,
+}
+
+MED_STATUS_TO_REMINDER = {
+    "active": MedicationSchedule.ReminderStatus.ACTIVE,
+    "paused": MedicationSchedule.ReminderStatus.PAUSED,
+    "completed": MedicationSchedule.ReminderStatus.COMPLETED,
+    "stopped": MedicationSchedule.ReminderStatus.COMPLETED,
+}
 
 
 class PrescriptionAnalysisViewSet(ModelViewSet):
@@ -65,6 +82,48 @@ class PrescriptionAnalysisViewSet(ModelViewSet):
             }
         )
 
+    @action(detail=True, methods=["post"], url_path="lifecycle")
+    def lifecycle(self, request, pk=None):
+        analysis = self.get_object()
+        new_status = str(request.data.get("status", "")).strip().lower()
+        reason = str(request.data.get("reason", "")).strip()[:200]
+        if new_status not in RX_LIFECYCLE_TO_REMINDER:
+            return Response(
+                {
+                    "detail": (
+                        "Invalid status. Choose one of: "
+                        f"{', '.join(sorted(RX_LIFECYCLE_TO_REMINDER))}."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        now_iso = timezone.now().isoformat()
+        payload = dict(analysis.analysis_payload or {})
+        payload["user_lifecycle"] = {
+            "status": new_status,
+            "reason": reason,
+            "updated_at": now_iso,
+        }
+        analysis.analysis_payload = payload
+        analysis.save(update_fields=["analysis_payload", "updated_at"])
+
+        mapped_reminder = RX_LIFECYCLE_TO_REMINDER[new_status]
+        for schedule in MedicationSchedule.objects.filter(medication__analysis=analysis):
+            plan = dict(schedule.notification_plan or {})
+            plan["user_status"] = new_status
+            plan["user_reason"] = reason
+            plan["status_updated_at"] = now_iso
+            schedule.reminder_status = mapped_reminder
+            schedule.notification_plan = plan
+            schedule.save(update_fields=["reminder_status", "notification_plan"])
+
+        analysis.refresh_from_db()
+        return Response(
+            PrescriptionAnalysisSerializer(analysis, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
+
 
 class MedicationViewSet(ReadOnlyModelViewSet):
     serializer_class = MedicationSerializer
@@ -75,4 +134,37 @@ class MedicationViewSet(ReadOnlyModelViewSet):
             Medication.objects.filter(owner=self.request.user)
             .select_related("analysis", "analysis__document")
             .prefetch_related("schedules", "warnings")
+        )
+
+    @action(detail=True, methods=["post"], url_path="status")
+    def update_status(self, request, pk=None):
+        medication = self.get_object()
+        new_status = str(request.data.get("status", "")).strip().lower()
+        reason = str(request.data.get("reason", "")).strip()[:200]
+        if new_status not in MED_STATUS_TO_REMINDER:
+            return Response(
+                {
+                    "detail": (
+                        "Invalid status. Choose one of: "
+                        f"{', '.join(sorted(MED_STATUS_TO_REMINDER))}."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        now_iso = timezone.now().isoformat()
+        mapped_reminder = MED_STATUS_TO_REMINDER[new_status]
+        for schedule in medication.schedules.all():
+            plan = dict(schedule.notification_plan or {})
+            plan["user_status"] = new_status
+            plan["user_reason"] = reason
+            plan["status_updated_at"] = now_iso
+            schedule.reminder_status = mapped_reminder
+            schedule.notification_plan = plan
+            schedule.save(update_fields=["reminder_status", "notification_plan"])
+
+        medication.refresh_from_db()
+        return Response(
+            MedicationSerializer(medication, context={"request": request}).data,
+            status=status.HTTP_200_OK,
         )

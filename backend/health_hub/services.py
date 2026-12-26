@@ -8,6 +8,7 @@ from google.genai import types
 
 from ai_services.gemini_config import GEMINI_MODULES
 from daily_health.models import JournalEntry, SymptomLog
+from daily_health.services import compute_weekly_progress
 from health_profiles.models import HealthProfile
 from health_trends.models import TimelineEvent, TrendInsight
 from medication_intelligence.models import (
@@ -17,28 +18,32 @@ from medication_intelligence.models import (
     PrescriptionAnalysis,
 )
 from report_analysis.models import ReportAnalysis
+from report_analysis.serializers import compute_report_freshness
 
 from .models import AssistantConversation, AssistantMessage
 
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "health-assistant-v4-gemini"
+PROMPT_VERSION = "health-assistant-v5-gemini"
 ASSISTANT_SYSTEM_INSTRUCTION = (
     "You are MedClaro, a warm, crystal-clear personal health guide talking to a real patient. "
     "Rules:\n"
     "1. MATCH THE USER'S REQUESTED LENGTH & TONE FIRST. If they ask for 'short', 'simple', "
     "'quick', or 'in 2 lines', keep the ENTIRE answer very concise (50-85 words, easy everyday words, "
     "zero jargon). Never pad a short answer with filler.\n"
-    "2. BE DATE-AWARE. Prioritize the newest reports by `source_date`, and distinguish active "
-    "prescriptions from older/expired ones (`is_expired: true`). Never say 'you are currently taking' "
-    "for an expired prescription.\n"
-    "3. SAFETY FIRST. If `prescription_warnings` contains any `critical` or `high` warning "
-    "(especially an allergy match like Amoxicillin / Amoxil), ALWAYS state it plainly in 1 short "
-    "sentence naming the medicine and warning.\n"
-    "4. GROUND EVERY FACT in exact names/values from the records (cholesterol, blood sugar, HbA1c, "
-    "TSH, Vitamin D, liver enzymes, etc.). Never say 'based on the JSON' or 'in your context'.\n"
-    "5. FORMATTING: Use short, scannable lines (a 1-2 sentence takeaway + a few tight '- ' bullets only "
-    "when helpful + 1 brief next step). No headers, no essays.\n"
+    "2. SEPARATE ACTIVE VS. ARCHIVED. Treat `active_today` items (current reports, active medicines, "
+    "ongoing symptoms) as today's status. Treat `historical_archive` (superseded/old reports, finished/stopped/"
+    "expired medicines, resolved symptoms) strictly as past history — NEVER say 'you are currently taking' "
+    "for a finished, stopped, or expired medicine.\n"
+    "3. HONOR MISMATCH FLAGS. If `mismatch_flags` includes:\n"
+    "   - `taking_expired_rx`: gently remind them to confirm a refill with their doctor.\n"
+    "   - `stopped_for_side_effect`: mention it carefully as a past side-effect stop.\n"
+    "   - `feels_worse_despite_stable_metrics`: validate their feeling and note that feeling worse despite "
+    "steady numbers is worth mentioning to a doctor.\n"
+    "   - `feels_better_despite_worsening_metrics`: celebrate feeling better while gently flagging the rising number.\n"
+    "4. SAFETY FIRST. If `prescription_warnings` contains any `critical` or `high` warning on an active "
+    "prescription (especially an allergy match like Amoxicillin / Amoxil), ALWAYS state it plainly in 1 short sentence.\n"
+    "5. GROUND EVERY FACT in exact names/values from the records. Never say 'based on the JSON' or 'in your context'.\n"
     "6. Never diagnose, prescribe, or change doses."
 )
 SENSITIVE_TERMS = {
@@ -112,35 +117,99 @@ def build_assistant_context(owner) -> dict:
     )[:12]
     trends = list(TrendInsight.objects.filter(owner=owner).order_by("label", "biomarker_name")[:15])
 
+    active_reports = []
+    archived_reports = []
+    for report in recent_reports:
+        lifecycle = (report.analysis_payload or {}).get("user_lifecycle") or {}
+        user_status = lifecycle.get("status")
+        freshness = compute_report_freshness(report)
+        serialized = {
+            "id": report.id,
+            "document_title": report.document.title,
+            "source_date": report.document.source_date.isoformat() if report.document.source_date else None,
+            "system_freshness": freshness,
+            "user_status": user_status or freshness,
+            "health_score": report.health_score,
+            "health_status": report.health_status,
+            "overall_summary": (report.analysis_payload or {}).get("overall_summary", ""),
+            "key_findings": report.key_findings[:4],
+            "abnormal_biomarkers": [
+                {
+                    "name": bm.name,
+                    "value": bm.value,
+                    "unit": bm.unit,
+                    "normal_range": bm.normal_range,
+                    "status": bm.status,
+                }
+                for bm in report.biomarkers.all()
+                if bm.status != "normal"
+            ][:8],
+            "doctor_prompts": report.doctor_prompts[:3],
+        }
+        if user_status in {"superseded", "archived"} or freshness == "historical":
+            archived_reports.append(serialized)
+        else:
+            active_reports.append(serialized)
+
+    active_meds = []
+    past_meds = []
+    mismatch_flags: list[str] = []
+    for medication in current_medications:
+        schedule = medication.schedules.first()
+        plan = (schedule.notification_plan or {}) if schedule else {}
+        rx_lifecycle = (medication.analysis.analysis_payload or {}).get("user_lifecycle") or {}
+        user_status = plan.get("user_status") or rx_lifecycle.get("status") or (schedule.reminder_status if schedule else "planned")
+        user_reason = plan.get("user_reason") or rx_lifecycle.get("reason") or ""
+        is_exp = medication.analysis.is_expired
+        med_obj = {
+            "brand_name": medication.brand_name,
+            "active_ingredient": medication.active_ingredient,
+            "strength": medication.strength,
+            "purpose": medication.purpose,
+            "prescription_title": medication.analysis.document.title,
+            "prescription_date": (
+                medication.analysis.prescription_date.isoformat()
+                if medication.analysis.prescription_date
+                else None
+            ),
+            "is_expired": is_exp,
+            "user_status": user_status,
+            "user_reason": user_reason,
+            "schedules": [
+                {
+                    "dosage": s.dosage,
+                    "frequency": s.frequency,
+                    "timing": s.timing,
+                }
+                for s in medication.schedules.all()
+            ],
+        }
+        if user_status in {"completed", "stopped", "paused"}:
+            past_meds.append(med_obj)
+            if user_status == "stopped" and "side effect" in user_reason.lower():
+                mismatch_flags.append(f"stopped_for_side_effect:{medication.brand_name}")
+        elif is_exp and user_status in {"active", "ongoing_renewed"}:
+            active_meds.append(med_obj)
+            mismatch_flags.append(f"taking_expired_rx:{medication.brand_name}")
+        elif is_exp:
+            past_meds.append(med_obj)
+        else:
+            active_meds.append(med_obj)
+
+    weekly_progress = compute_weekly_progress(owner)
+    for flag in weekly_progress.get("mismatch_flags", []):
+        if flag not in mismatch_flags:
+            mismatch_flags.append(flag)
+
+    ongoing_symptoms = [s for s in symptoms if s.ended_at is None]
+    resolved_symptoms = [s for s in symptoms if s.ended_at is not None]
+
     return {
-        "profile": _serialize_profile(profile),
+        "profile": _profile_context_dict(profile),
         "allergies": _profile_relation(profile, "allergies", ["name", "reaction", "severity"]),
         "known_conditions": _profile_relation(profile, "known_conditions", ["name", "status"]),
         "family_history": _profile_relation(profile, "family_history", ["relation", "condition"]),
-        "recent_reports": [
-            {
-                "id": report.id,
-                "document_title": report.document.title,
-                "source_date": report.document.source_date.isoformat() if report.document.source_date else None,
-                "health_score": report.health_score,
-                "health_status": report.health_status,
-                "overall_summary": (report.analysis_payload or {}).get("overall_summary", ""),
-                "key_findings": report.key_findings[:4],
-                "abnormal_biomarkers": [
-                    {
-                        "name": bm.name,
-                        "value": bm.value,
-                        "unit": bm.unit,
-                        "normal_range": bm.normal_range,
-                        "status": bm.status,
-                    }
-                    for bm in report.biomarkers.all()
-                    if bm.status != "normal"
-                ][:8],
-                "doctor_prompts": report.doctor_prompts[:3],
-            }
-            for report in recent_reports
-        ],
+        "recent_reports": active_reports + archived_reports,
         "biomarker_trends": [
             {
                 "biomarker": trend.biomarker_name,
@@ -151,30 +220,7 @@ def build_assistant_context(owner) -> dict:
             }
             for trend in trends
         ],
-        "current_medicines": [
-            {
-                "brand_name": medication.brand_name,
-                "active_ingredient": medication.active_ingredient,
-                "strength": medication.strength,
-                "purpose": medication.purpose,
-                "prescription_title": medication.analysis.document.title,
-                "prescription_date": (
-                    medication.analysis.prescription_date.isoformat()
-                    if medication.analysis.prescription_date
-                    else None
-                ),
-                "is_expired": medication.analysis.is_expired,
-                "schedules": [
-                    {
-                        "dosage": schedule.dosage,
-                        "frequency": schedule.frequency,
-                        "timing": schedule.timing,
-                    }
-                    for schedule in medication.schedules.all()
-                ],
-            }
-            for medication in current_medications
-        ],
+        "current_medicines": active_meds + past_meds,
         "prescription_warnings": [
             {
                 "title": warning.title,
@@ -186,6 +232,33 @@ def build_assistant_context(owner) -> dict:
             }
             for warning in warnings
         ],
+        "active_today": {
+            "current_reports": active_reports,
+            "active_medicines": active_meds,
+            "ongoing_symptoms": [
+                {
+                    "symptom": s.symptom,
+                    "severity": s.severity,
+                    "pain_level": s.pain_level,
+                    "started_at": s.started_at,
+                    "doctor_consultation_recommended": s.doctor_consultation_recommended,
+                }
+                for s in ongoing_symptoms
+            ],
+            "weekly_progress": weekly_progress,
+        },
+        "historical_archive": {
+            "older_or_superseded_reports": archived_reports,
+            "finished_stopped_or_expired_medicines": past_meds,
+            "resolved_symptoms": [
+                {
+                    "symptom": s.symptom,
+                    "ended_at": s.ended_at,
+                }
+                for s in resolved_symptoms
+            ],
+        },
+        "mismatch_flags": mismatch_flags,
         "symptoms_and_journal": {
             "recent_symptoms": [
                 {
@@ -193,6 +266,7 @@ def build_assistant_context(owner) -> dict:
                     "severity": symptom.severity,
                     "pain_level": symptom.pain_level,
                     "started_at": symptom.started_at,
+                    "ended_at": symptom.ended_at,
                     "doctor_consultation_recommended": symptom.doctor_consultation_recommended,
                 }
                 for symptom in symptoms
@@ -204,6 +278,12 @@ def build_assistant_context(owner) -> dict:
                     "mood": entry.mood,
                     "stress": entry.stress,
                     "sleep_hours": str(entry.sleep_hours) if entry.sleep_hours is not None else None,
+                    "energy": entry.energy,
+                    "water_ml": entry.water_ml,
+                    "systolic_bp": entry.systolic_bp,
+                    "diastolic_bp": entry.diastolic_bp,
+                    "blood_sugar_mg_dl": entry.blood_sugar_mg_dl,
+                    "tags": entry.tags,
                     "notes": entry.notes[:160],
                 }
                 for entry in journal_entries
@@ -283,11 +363,11 @@ def _generate_assistant_response(
         "allergies": context.get("allergies", []),
         "known_conditions": context.get("known_conditions", []),
         "family_history": context.get("family_history", []),
-        "recent_reports": context.get("recent_reports", []),
+        "active_today": context.get("active_today", {}),
+        "historical_archive": context.get("historical_archive", {}),
+        "mismatch_flags": context.get("mismatch_flags", []),
         "biomarker_trends": context.get("biomarker_trends", []),
-        "current_medicines": context.get("current_medicines", []),
         "prescription_warnings": context.get("prescription_warnings", []),
-        "recent_symptoms": (context.get("symptoms_and_journal") or {}).get("recent_symptoms", []),
         "recent_journal": (context.get("symptoms_and_journal") or {}).get("recent_journal", []),
     }
 
@@ -391,6 +471,10 @@ def _profile_summary(owner) -> dict:
         "allergy_count": profile.allergies.count(),
         "condition_count": profile.known_conditions.count(),
     }
+
+
+def _profile_context_dict(profile: HealthProfile | None) -> dict:
+    return _serialize_profile(profile)
 
 
 def _serialize_profile(profile: HealthProfile | None) -> dict:
@@ -529,14 +613,27 @@ def _recent_timeline(owner) -> list[dict]:
 
 def _ranked_alerts(owner) -> list[dict]:
     alerts = []
-    for warning in MedicationWarning.objects.filter(
-        analysis__owner=owner,
-        severity__in=[
-            MedicationWarning.Severity.CRITICAL,
-            MedicationWarning.Severity.HIGH,
-            MedicationWarning.Severity.MODERATE,
-        ],
-    ).order_by("-created_at")[:5]:
+    for warning in (
+        MedicationWarning.objects.filter(
+            analysis__owner=owner,
+            severity__in=[
+                MedicationWarning.Severity.CRITICAL,
+                MedicationWarning.Severity.HIGH,
+                MedicationWarning.Severity.MODERATE,
+            ],
+        )
+        .select_related("medication", "analysis")
+        .prefetch_related("medication__schedules")
+        .order_by("-created_at")[:12]
+    ):
+        rx_lifecycle = (warning.analysis.analysis_payload or {}).get("user_lifecycle") or {}
+        if rx_lifecycle.get("status") in {"completed", "stopped"}:
+            continue
+        if warning.medication:
+            med_sched = warning.medication.schedules.first()
+            med_plan = (med_sched.notification_plan or {}) if med_sched else {}
+            if med_plan.get("user_status") in {"completed", "stopped"}:
+                continue
         alerts.append(
             {
                 "priority": _severity_priority(warning.severity),
@@ -546,6 +643,8 @@ def _ranked_alerts(owner) -> list[dict]:
                 "severity": warning.severity,
             }
         )
+        if len(alerts) >= 5:
+            break
     for trend in TrendInsight.objects.filter(
         owner=owner,
         label__in=[

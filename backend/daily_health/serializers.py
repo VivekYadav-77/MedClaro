@@ -1,10 +1,20 @@
+from django.utils import timezone
 from rest_framework import serializers
 
 from .models import JournalEntry, LifestylePlan, SymptomLog
-from .services import apply_symptom_safety, generate_lifestyle_plan, upsert_journal_timeline
+from .services import (
+    apply_symptom_safety,
+    compute_plan_freshness,
+    generate_lifestyle_plan,
+    upsert_journal_timeline,
+)
 
 
 class SymptomLogSerializer(serializers.ModelSerializer):
+    is_resolved = serializers.SerializerMethodField()
+    age_days = serializers.SerializerMethodField()
+    needs_followup = serializers.SerializerMethodField()
+
     class Meta:
         model = SymptomLog
         fields = [
@@ -14,6 +24,9 @@ class SymptomLogSerializer(serializers.ModelSerializer):
             "pain_level",
             "started_at",
             "ended_at",
+            "is_resolved",
+            "age_days",
+            "needs_followup",
             "triggers",
             "notes",
             "doctor_consultation_recommended",
@@ -23,11 +36,23 @@ class SymptomLogSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id",
+            "is_resolved",
+            "age_days",
+            "needs_followup",
             "doctor_consultation_recommended",
             "safety_notes",
             "created_at",
             "updated_at",
         ]
+
+    def get_is_resolved(self, obj):
+        return obj.ended_at is not None
+
+    def get_age_days(self, obj):
+        return max(0, (timezone.now().date() - obj.started_at.date()).days)
+
+    def get_needs_followup(self, obj):
+        return obj.ended_at is None and (timezone.now().date() - obj.started_at.date()).days >= 3
 
     def create(self, validated_data):
         symptom = SymptomLog.objects.create(owner=self.context["request"].user, **validated_data)
@@ -80,6 +105,9 @@ class JournalEntrySerializer(serializers.ModelSerializer):
 
 
 class LifestylePlanSerializer(serializers.ModelSerializer):
+    is_outdated = serializers.SerializerMethodField()
+    outdated_reason = serializers.SerializerMethodField()
+
     class Meta:
         model = LifestylePlan
         fields = [
@@ -91,12 +119,22 @@ class LifestylePlanSerializer(serializers.ModelSerializer):
             "restrictions",
             "doctor_consultation_prompts",
             "safety_notes",
+            "is_outdated",
+            "outdated_reason",
             "input_context",
             "model_name",
             "prompt_version",
             "generated_at",
         ]
         read_only_fields = fields
+
+    def get_is_outdated(self, obj):
+        outdated, _reason = compute_plan_freshness(obj)
+        return outdated
+
+    def get_outdated_reason(self, obj):
+        _outdated, reason = compute_plan_freshness(obj)
+        return reason
 
 
 class LifestylePlanCreateSerializer(serializers.Serializer):

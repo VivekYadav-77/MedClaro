@@ -1,3 +1,4 @@
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -8,6 +9,9 @@ from ai_services.gemini_client import GeminiServiceError
 
 from .models import ReportAnalysis
 from .serializers import ReportAnalysisCreateSerializer, ReportAnalysisSerializer
+
+
+VALID_REPORT_LIFECYCLE = {"current", "superseded", "archived"}
 
 
 class ReportAnalysisViewSet(ModelViewSet):
@@ -53,4 +57,28 @@ class ReportAnalysisViewSet(ModelViewSet):
                 "safety_review_required": analysis.safety_review_required,
                 "updated_at": analysis.updated_at,
             }
+        )
+
+    @action(detail=True, methods=["post"], url_path="lifecycle")
+    def lifecycle(self, request, pk=None):
+        analysis = self.get_object()
+        new_status = str(request.data.get("status", "")).strip().lower()
+        reason = str(request.data.get("reason", "")).strip()[:200]
+        if new_status not in VALID_REPORT_LIFECYCLE:
+            return Response(
+                {"detail": f"Invalid status. Choose one of: {', '.join(sorted(VALID_REPORT_LIFECYCLE))}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = dict(analysis.analysis_payload or {})
+        payload["user_lifecycle"] = {
+            "status": new_status,
+            "reason": reason,
+            "updated_at": timezone.now().isoformat(),
+        }
+        analysis.analysis_payload = payload
+        analysis.save(update_fields=["analysis_payload", "updated_at"])
+        return Response(
+            ReportAnalysisSerializer(analysis, context={"request": request}).data,
+            status=status.HTTP_200_OK,
         )

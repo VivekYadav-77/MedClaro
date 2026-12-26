@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -125,3 +125,55 @@ class DailyHealthApiTests(APITestCase):
         self.assertEqual(symptom_response.status_code, 200)
         self.assertEqual(journal_response.data, [])
         self.assertEqual(symptom_response.data, [])
+
+    def test_weekly_progress_detects_improved_dropped_and_mismatch(self):
+        today = timezone.now().date()
+        # Previous week
+        JournalEntry.objects.create(
+            owner=self.user,
+            entry_date=today - timedelta(days=9),
+            sleep_hours="5.5",
+            stress=8,
+            water_ml=2200,
+        )
+        # Current week: better sleep & stress, lower water, user feels worse
+        JournalEntry.objects.create(
+            owner=self.user,
+            entry_date=today - timedelta(days=1),
+            sleep_hours="7.5",
+            stress=4,
+            water_ml=1400,
+            tags=["feeling:worse"],
+        )
+
+        response = self.client.get("/api/v1/daily-health/weekly-progress/")
+
+        self.assertEqual(response.status_code, 200)
+        improved_metrics = {item["metric"] for item in response.data["improved"]}
+        dropped_metrics = {item["metric"] for item in response.data["needs_attention"]}
+        self.assertIn("Sleep", improved_metrics)
+        self.assertIn("Stress", improved_metrics)
+        self.assertIn("Water intake", dropped_metrics)
+        self.assertEqual(response.data["user_feeling"], "worse")
+
+    def test_symptom_status_update_appends_history_and_resolves(self):
+        symptom = SymptomLog.objects.create(
+            owner=self.user,
+            symptom="Fatigue",
+            severity=SymptomLog.Severity.MILD,
+            pain_level=2,
+            started_at=timezone.now() - timedelta(days=4),
+            notes="Started Monday.",
+        )
+
+        response = self.client.post(
+            f"/api/v1/daily-health/symptoms/{symptom.id}/status-update/",
+            {"state": "resolved", "note": "Feeling rested now"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["is_resolved"])
+        self.assertFalse(response.data["needs_followup"])
+        self.assertIn("Started Monday.", response.data["notes"])
+        self.assertIn("Resolved: Feeling rested now", response.data["notes"])

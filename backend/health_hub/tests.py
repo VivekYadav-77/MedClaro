@@ -173,3 +173,24 @@ class HealthHubApiTests(APITestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, [])
+
+    def test_completed_medicine_excluded_from_active_alerts(self):
+        # Mark the Amoxil allergy-flagged medicine as completed
+        med = Medication.objects.get(owner=self.user, brand_name="Amoxil")
+        schedule = med.schedules.first()
+        schedule.reminder_status = MedicationSchedule.ReminderStatus.COMPLETED
+        schedule.notification_plan = {"user_status": "completed", "user_reason": "Finished course"}
+        schedule.save(update_fields=["reminder_status", "notification_plan"])
+
+        dashboard = self.client.get("/api/v1/health-hub/dashboard/")
+        context = self.client.get("/api/v1/health-hub/memory-context/")
+
+        self.assertEqual(dashboard.status_code, 200)
+        # Only the trend alert remains; completed med alert is gone
+        self.assertEqual(len(dashboard.data["alerts"]), 1)
+        self.assertEqual(dashboard.data["alerts"][0]["kind"], "trend")
+        self.assertEqual(len(context.data["active_today"]["active_medicines"]), 0)
+        self.assertEqual(
+            len(context.data["historical_archive"]["finished_stopped_or_expired_medicines"]),
+            1,
+        )

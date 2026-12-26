@@ -49,6 +49,8 @@ class MedicationWarningSerializer(serializers.ModelSerializer):
 class MedicationSerializer(serializers.ModelSerializer):
     schedules = MedicationScheduleSerializer(many=True, read_only=True)
     warnings = MedicationWarningSerializer(many=True, read_only=True)
+    user_status = serializers.SerializerMethodField()
+    user_reason = serializers.SerializerMethodField()
 
     class Meta:
         model = Medication
@@ -67,16 +69,34 @@ class MedicationSerializer(serializers.ModelSerializer):
             "pregnancy_breastfeeding_note",
             "duplicate_key",
             "sort_order",
+            "user_status",
+            "user_reason",
             "schedules",
             "warnings",
         ]
         read_only_fields = fields
+
+    def get_user_status(self, obj):
+        schedule = obj.schedules.first()
+        if not schedule:
+            return "planned"
+        plan = schedule.notification_plan or {}
+        return plan.get("user_status") or schedule.reminder_status
+
+    def get_user_reason(self, obj):
+        schedule = obj.schedules.first()
+        if not schedule:
+            return ""
+        return (schedule.notification_plan or {}).get("user_reason", "")
 
 
 class PrescriptionAnalysisSerializer(serializers.ModelSerializer):
     medications = MedicationSerializer(many=True, read_only=True)
     medication_warnings = MedicationWarningSerializer(many=True, read_only=True)
     document_title = serializers.CharField(source="document.title", read_only=True)
+    user_lifecycle = serializers.SerializerMethodField()
+    effective_status = serializers.SerializerMethodField()
+    mismatch_flags = serializers.SerializerMethodField()
 
     class Meta:
         model = PrescriptionAnalysis
@@ -89,6 +109,9 @@ class PrescriptionAnalysisSerializer(serializers.ModelSerializer):
             "prescription_date",
             "expiry_date",
             "is_expired",
+            "user_lifecycle",
+            "effective_status",
+            "mismatch_flags",
             "summary",
             "warnings",
             "safety_review_required",
@@ -105,6 +128,26 @@ class PrescriptionAnalysisSerializer(serializers.ModelSerializer):
             "medication_warnings",
         ]
         read_only_fields = fields
+
+    def get_user_lifecycle(self, obj):
+        return (obj.analysis_payload or {}).get("user_lifecycle") or None
+
+    def get_effective_status(self, obj):
+        lifecycle = (obj.analysis_payload or {}).get("user_lifecycle") or {}
+        if lifecycle.get("status"):
+            return lifecycle["status"]
+        return "expired" if obj.is_expired else "active"
+
+    def get_mismatch_flags(self, obj):
+        flags = []
+        lifecycle = (obj.analysis_payload or {}).get("user_lifecycle") or {}
+        user_status = lifecycle.get("status")
+        if obj.is_expired and user_status in {"active", "ongoing_renewed"}:
+            flags.append("taking_expired_rx")
+        reason = (lifecycle.get("reason") or "").lower()
+        if user_status == "stopped" and "side effect" in reason:
+            flags.append("stopped_for_side_effect")
+        return flags
 
 
 class PrescriptionAnalysisCreateSerializer(serializers.Serializer):

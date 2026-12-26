@@ -34,6 +34,9 @@ type SymptomLog = {
   pain_level: number | null;
   started_at: string;
   ended_at: string | null;
+  is_resolved?: boolean;
+  age_days?: number;
+  needs_followup?: boolean;
   triggers: string[];
   notes: string;
   doctor_consultation_recommended: boolean;
@@ -66,9 +69,31 @@ type LifestylePlan = {
   restrictions: string[];
   doctor_consultation_prompts: string[];
   safety_notes: string[];
+  is_outdated?: boolean;
+  outdated_reason?: string;
   model_name: string;
   prompt_version: string;
   generated_at?: string;
+};
+
+type ProgressDelta = {
+  metric: string;
+  previous: number | null;
+  current: number | null;
+  delta: number | null;
+  unit: string;
+  direction: string;
+};
+
+type WeeklyProgress = {
+  logged_days_this_week: number;
+  improved: ProgressDelta[];
+  needs_attention: ProgressDelta[];
+  steady: ProgressDelta[];
+  missing_signals: string[];
+  user_feeling: string | null;
+  mismatch_flags: string[];
+  mismatch_messages: string[];
 };
 
 type DailyTab = "checkin" | "plans" | "history";
@@ -111,6 +136,7 @@ export default function DailyHealthPage() {
   const [systolicBp, setSystolicBp] = useState("");
   const [diastolicBp, setDiastolicBp] = useState("");
   const [bloodSugar, setBloodSugar] = useState("");
+  const [userFeeling, setUserFeeling] = useState("same");
 
   // History & Plans
   const [search, setSearch] = useState("");
@@ -118,6 +144,8 @@ export default function DailyHealthPage() {
   const [symptoms, setSymptoms] = useState<SymptomLog[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
   const [plans, setPlans] = useState<LifestylePlan[]>([]);
+  const [weeklyProgress, setWeeklyProgress] = useState<WeeklyProgress | null>(null);
+  const [updatingSymptomId, setUpdatingSymptomId] = useState<number | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -161,14 +189,16 @@ export default function DailyHealthPage() {
     setLoading(true);
     setErrorMsg("");
     try {
-      const [symptomData, journalData, planData] = await Promise.all([
+      const [symptomData, journalData, planData, progressData] = await Promise.all([
         apiGet<SymptomLog[]>("/daily-health/symptoms/", token),
         apiGet<JournalEntry[]>("/daily-health/journal/", token),
-        apiGet<LifestylePlan[]>("/daily-health/plans/", token)
+        apiGet<LifestylePlan[]>("/daily-health/plans/", token),
+        apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null)
       ]);
       setSymptoms(symptomData);
       setJournal(journalData);
       setPlans(planData);
+      setWeeklyProgress(progressData);
     } catch {
       setErrorMsg("Could not load your daily health records. Please refresh.");
     } finally {
@@ -237,10 +267,12 @@ export default function DailyHealthPage() {
           systolic_bp: systolicBp ? Number(systolicBp) : null,
           diastolic_bp: diastolicBp ? Number(diastolicBp) : null,
           blood_sugar_mg_dl: bloodSugar ? Number(bloodSugar) : null,
-          tags
+          tags: Array.from(new Set([...tags.filter((t) => !t.startsWith("feeling:")), `feeling:${userFeeling}`]))
         }
       });
       setJournal((curr) => [saved, ...curr]);
+      const refreshedProgress = await apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null);
+      if (refreshedProgress) setWeeklyProgress(refreshedProgress);
       setJournalTitle("");
       setJournalNotes("");
       setSleepHours("");
@@ -249,7 +281,11 @@ export default function DailyHealthPage() {
       setDiastolicBp("");
       setBloodSugar("");
       setTags([]);
-      setSuccessMsg("Journal entry saved for today.");
+      setSuccessMsg(
+        userFeeling === "severe"
+          ? "Saved. Because you marked feeling severe, consider speaking with a clinician promptly."
+          : "Journal entry saved for today."
+      );
     } catch {
       setErrorMsg("Could not save journal entry. Check your numbers and try again.");
     } finally {
@@ -274,6 +310,32 @@ export default function DailyHealthPage() {
       setErrorMsg("Could not generate plan right now. Please try again.");
     } finally {
       setPlanningType(null);
+    }
+  }
+
+  async function updateSymptomState(symptomId: number, state: string) {
+    setUpdatingSymptomId(symptomId);
+    setErrorMsg("");
+    try {
+      const updated = await apiJson<SymptomLog>(`/daily-health/symptoms/${symptomId}/status-update/`, {
+        method: "POST",
+        token,
+        body: { state }
+      });
+      setSymptoms((curr) => curr.map((s) => (s.id === updated.id ? updated : s)));
+      const refreshedProgress = await apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null);
+      if (refreshedProgress) setWeeklyProgress(refreshedProgress);
+      setSuccessMsg(
+        state === "resolved"
+          ? `Marked "${updated.symptom}" as resolved.`
+          : state === "severe"
+            ? `Escalated "${updated.symptom}" to severe — review with a clinician.`
+            : `Updated "${updated.symptom}" status to ${state}.`
+      );
+    } catch {
+      setErrorMsg("Could not update symptom status. Please try again.");
+    } finally {
+      setUpdatingSymptomId(null);
     }
   }
 
@@ -343,6 +405,11 @@ export default function DailyHealthPage() {
           <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
           {successMsg}
         </div>
+      ) : null}
+
+      {/* Weekly Progress Summary (What Improved vs. Dropped) */}
+      {weeklyProgress && weeklyProgress.logged_days_this_week > 0 ? (
+        <WeeklyProgressCard progress={weeklyProgress} />
       ) : null}
 
       {/* Airy 3-Tab Navigation */}
@@ -542,6 +609,37 @@ export default function DailyHealthPage() {
                   <RangeSlider icon={Zap} label="Energy" min={1} max={10} value={energy} onChange={setEnergy} />
                 </div>
 
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-slate-600">How does your week feel overall?</p>
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      { value: "better", label: "Better", cls: "bg-emerald-600 text-white" },
+                      { value: "same", label: "Same", cls: "bg-claro-ink text-white" },
+                      { value: "worse", label: "Worse", cls: "bg-amber-600 text-white" },
+                      { value: "severe", label: "Severe", cls: "bg-red-700 text-white" }
+                    ].map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setUserFeeling(opt.value)}
+                        className={cn(
+                          "rounded-full px-4 py-1.5 text-xs font-semibold transition",
+                          userFeeling === opt.value
+                            ? opt.cls
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  {userFeeling === "severe" ? (
+                    <p className="mt-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-900">
+                      If you are experiencing severe symptoms right now, please contact a doctor or urgent care promptly.
+                    </p>
+                  ) : null}
+                </div>
+
                 <div className="grid gap-3 rounded-2xl bg-slate-50 p-4 sm:grid-cols-4">
                   <label className="block text-xs font-semibold text-slate-600">
                     <span className="inline-flex items-center gap-1">
@@ -677,6 +775,21 @@ export default function DailyHealthPage() {
                   key={plan.id}
                   className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm"
                 >
+                  {plan.is_outdated ? (
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                      <span>
+                        <strong>Outdated plan:</strong> {plan.outdated_reason || "Newer health records are available."}
+                      </span>
+                      <button
+                        className="font-semibold underline"
+                        type="button"
+                        disabled={planningType !== null}
+                        onClick={() => generatePlan(plan.plan_type as "diet" | "exercise")}
+                      >
+                        Refresh plan
+                      </button>
+                    </div>
+                  ) : null}
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <h2 className="text-xl font-semibold text-claro-ink">{plan.title}</h2>
@@ -750,17 +863,48 @@ export default function DailyHealthPage() {
                           {item.symptom}{" "}
                           <span className="text-xs font-medium capitalize text-slate-500">· {item.severity}</span>
                         </p>
-                        {item.doctor_consultation_recommended ? (
-                          <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
-                            Review with doctor
-                          </span>
-                        ) : null}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {item.is_resolved ? (
+                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                              Resolved
+                            </span>
+                          ) : item.doctor_consultation_recommended ? (
+                            <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
+                              Review with doctor
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
                       <p className="mt-1 text-xs text-slate-500">
                         {formatLocalDate(item.started_at)}
                         {item.pain_level !== null ? ` · Pain ${item.pain_level}/10` : ""}
+                        {item.needs_followup ? " · Still ongoing?" : ""}
                       </p>
-                      {item.notes ? <p className="mt-1.5 text-sm text-slate-700">{item.notes}</p> : null}
+                      {item.notes ? (
+                        <p className="mt-1.5 whitespace-pre-line text-sm text-slate-700">{item.notes}</p>
+                      ) : null}
+                      {!item.is_resolved ? (
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                          {(["improving", "worsening", "severe", "resolved"] as const).map((state) => (
+                            <button
+                              key={state}
+                              type="button"
+                              disabled={updatingSymptomId === item.id}
+                              onClick={() => updateSymptomState(item.id, state)}
+                              className={cn(
+                                "rounded-full border px-2.5 py-1 text-[11px] font-semibold capitalize transition",
+                                state === "resolved"
+                                  ? "border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50"
+                                  : state === "severe"
+                                    ? "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
+                                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                              )}
+                            >
+                              {state === "worsening" ? "Worse" : state}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
                     </article>
                   ))
                 ) : (
@@ -807,6 +951,54 @@ export default function DailyHealthPage() {
         </div>
       ) : null}
     </div>
+  );
+}
+
+function WeeklyProgressCard({ progress }: { progress: WeeklyProgress }) {
+  const hasComparisons = progress.improved.length > 0 || progress.needs_attention.length > 0;
+  return (
+    <section className="mt-5 rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Activity className="h-4 w-4 text-claro-blue" aria-hidden />
+          <h2 className="text-sm font-semibold text-claro-ink">Last 7 days progress</h2>
+        </div>
+        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+          Logged {progress.logged_days_this_week} of 7 days
+        </span>
+      </div>
+
+      {hasComparisons ? (
+        <div className="mt-3 flex flex-wrap gap-2">
+          {progress.improved.map((item) => (
+            <span
+              key={item.metric}
+              className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800"
+            >
+              ↑ {item.metric}: {item.previous} → {item.current} {item.unit}
+            </span>
+          ))}
+          {progress.needs_attention.map((item) => (
+            <span
+              key={item.metric}
+              className="rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+            >
+              ↓ {item.metric}: {item.previous} → {item.current} {item.unit}
+            </span>
+          ))}
+        </div>
+      ) : (
+        <p className="mt-2 text-xs text-slate-500">
+          Keep checking in across a second week to unlock automatic Improved vs. Needs Watch comparisons.
+        </p>
+      )}
+
+      {progress.mismatch_messages.length > 0 ? (
+        <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2 text-xs font-medium text-amber-900">
+          {progress.mismatch_messages.join(" ")}
+        </div>
+      ) : null}
+    </section>
   );
 }
 

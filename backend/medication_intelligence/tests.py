@@ -292,3 +292,47 @@ class PrescriptionAnalysisApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["status"], PrescriptionAnalysis.ProcessingStatus.COMPLETED)
         self.assertEqual(response.data["medication_count"], 2)
+
+    @patch("medication_intelligence.services.generate_structured")
+    def test_expired_rx_marked_ongoing_emits_mismatch_flag(self, mock_generate):
+        mock_generate.return_value = (_sample_prescription_extraction(), "gemini-3.1-flash-lite")
+        self.document.source_date = date(2026, 1, 1)
+        self.document.save(update_fields=["source_date"])
+
+        created = self.client.post(
+            "/api/v1/prescriptions/analyses/",
+            {"document_id": self.document.id},
+            format="json",
+        )
+        analysis_id = created.data["id"]
+
+        response = self.client.post(
+            f"/api/v1/prescriptions/analyses/{analysis_id}/lifecycle/",
+            {"status": "ongoing_renewed", "reason": "Doctor renewed"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["is_expired"])
+        self.assertIn("taking_expired_rx", response.data["mismatch_flags"])
+
+    @patch("medication_intelligence.services.generate_structured")
+    def test_individual_medication_status_update(self, mock_generate):
+        mock_generate.return_value = (_sample_prescription_extraction(), "gemini-3.1-flash-lite")
+
+        created = self.client.post(
+            "/api/v1/prescriptions/analyses/",
+            {"document_id": self.document.id},
+            format="json",
+        )
+        med_id = created.data["medications"][0]["id"]
+
+        response = self.client.post(
+            f"/api/v1/prescriptions/medications/{med_id}/status/",
+            {"status": "stopped", "reason": "Mild side effect"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["user_status"], "stopped")
+        self.assertEqual(response.data["user_reason"], "Mild side effect")

@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import logging
 
+from datetime import timedelta
+
 from django.db.models import Q
+from django.utils import timezone
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -18,8 +21,23 @@ from .models import JournalEntry, LifestylePlan, SymptomLog
 
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "lifestyle-planner-v2-gemini"
+PROMPT_VERSION = "lifestyle-planner-v3-gemini"
 URGENT_SYMPTOMS = {"chest pain", "trouble breathing", "fainting", "severe allergic reaction"}
+
+HIGHER_IS_BETTER_METRICS = [
+    ("sleep_hours", "Sleep", "h", 0.3),
+    ("energy", "Energy", "/10", 0.5),
+    ("mood", "Mood", "/10", 0.5),
+    ("water_ml", "Water intake", "ml", 150.0),
+]
+
+LOWER_IS_BETTER_METRICS = [
+    ("stress", "Stress", "/10", 0.5),
+    ("pain", "Pain", "/10", 0.5),
+    ("systolic_bp", "BP (top)", "mmHg", 3.0),
+    ("diastolic_bp", "BP (bottom)", "mmHg", 2.0),
+    ("blood_sugar_mg_dl", "Blood sugar", "mg/dL", 4.0),
+]
 
 PLAN_SYSTEM_INSTRUCTION = (
     "You are MedClaro's practical, conservative lifestyle planner. "
@@ -249,10 +267,32 @@ def build_lifestyle_context(owner) -> dict:
     medicines = (
         Medication.objects.filter(owner=owner)
         .select_related("analysis")
+        .prefetch_related("schedules")
         .order_by("-analysis__prescription_date", "-created_at")[:12]
     )
-    recent_symptoms = SymptomLog.objects.filter(owner=owner).order_by("-started_at")[:5]
+    recent_symptoms = SymptomLog.objects.filter(owner=owner, ended_at__isnull=True).order_by("-started_at")[:5]
+    resolved_symptoms = SymptomLog.objects.filter(owner=owner, ended_at__isnull=False).order_by("-ended_at")[:3]
     recent_journal = JournalEntry.objects.filter(owner=owner).order_by("-entry_date", "-created_at")[:5]
+    weekly_progress = compute_weekly_progress(owner)
+
+    active_meds = []
+    stopped_meds = []
+    for medication in medicines:
+        schedule = medication.schedules.first()
+        plan = (schedule.notification_plan or {}) if schedule else {}
+        user_status = plan.get("user_status") or (schedule.reminder_status if schedule else "planned")
+        entry = {
+            "brand_name": medication.brand_name,
+            "active_ingredient": medication.active_ingredient,
+            "food_warnings": medication.food_warnings,
+            "status": user_status,
+            "reason": plan.get("user_reason", ""),
+            "is_expired_rx": medication.analysis.is_expired,
+        }
+        if user_status in {"completed", "stopped", "paused"}:
+            stopped_meds.append(entry)
+        else:
+            active_meds.append(entry)
 
     return {
         "profile": _profile_context(profile),
@@ -284,19 +324,17 @@ def build_lifestyle_context(owner) -> dict:
             }
             for trend in trends
         ],
-        "medications": [
-            {
-                "brand_name": medication.brand_name,
-                "active_ingredient": medication.active_ingredient,
-                "food_warnings": medication.food_warnings,
-                "is_expired": medication.analysis.is_expired,
-            }
-            for medication in medicines
-        ],
-        "recent_symptoms": [
+        "medications": active_meds,
+        "stopped_or_finished_medications": stopped_meds,
+        "ongoing_symptoms": [
             {"symptom": s.symptom, "severity": s.severity, "pain_level": s.pain_level}
             for s in recent_symptoms
         ],
+        "recently_resolved_symptoms": [
+            {"symptom": s.symptom, "ended_at": s.ended_at.date().isoformat() if s.ended_at else None}
+            for s in resolved_symptoms
+        ],
+        "weekly_progress": weekly_progress,
         "recent_journal": [
             {
                 "date": j.entry_date.isoformat(),
@@ -320,6 +358,172 @@ def search_journal(owner, query: str):
             | Q(tags__icontains=query)
         )
     return entries
+
+
+def update_symptom_status(symptom_log: SymptomLog, state: str, note: str = "") -> SymptomLog:
+    """Append a dated status update without erasing original symptom history."""
+    today_label = timezone.now().strftime("%d %b")
+    clean_note = note.strip()[:160]
+    label_map = {
+        "ongoing": "Ongoing",
+        "improving": "Improving",
+        "worsening": "Getting worse",
+        "severe": "Marked Severe",
+        "resolved": "Resolved",
+    }
+    entry_line = f"[{today_label}] {label_map.get(state, state.title())}"
+    if clean_note:
+        entry_line += f": {clean_note}"
+
+    existing = (symptom_log.notes or "").strip()
+    symptom_log.notes = f"{existing}\n{entry_line}".strip() if existing else entry_line
+
+    if state == "resolved":
+        symptom_log.ended_at = timezone.now()
+    elif state in {"ongoing", "improving", "worsening", "severe"}:
+        symptom_log.ended_at = None
+        if state == "severe":
+            symptom_log.severity = SymptomLog.Severity.SEVERE
+
+    symptom_log.save()
+    return apply_symptom_safety(symptom_log)
+
+
+def compute_plan_freshness(plan: LifestylePlan) -> tuple[bool, str]:
+    now = timezone.now()
+    if (now - plan.generated_at).days > 30:
+        return True, "Generated more than 30 days ago."
+
+    newer_report = (
+        ReportAnalysis.objects.filter(
+            owner=plan.owner,
+            status=ReportAnalysis.ProcessingStatus.COMPLETED,
+            completed_at__gt=plan.generated_at,
+        )
+        .select_related("document")
+        .first()
+    )
+    if newer_report:
+        return True, f"Newer lab report available ({newer_report.document.title})."
+
+    profile = getattr(plan.owner, "health_profile", None)
+    if profile and profile.updated_at > plan.generated_at:
+        return True, "Your health profile was updated after this plan was created."
+
+    return False, ""
+
+
+def compute_weekly_progress(owner) -> dict:
+    """Compare last 7 days vs. previous 7 days across polarity-aware daily metrics & feelings."""
+    today = timezone.now().date()
+    curr_start = today - timedelta(days=6)
+    prev_start = today - timedelta(days=13)
+    prev_end = today - timedelta(days=7)
+
+    curr_journal = list(JournalEntry.objects.filter(owner=owner, entry_date__gte=curr_start, entry_date__lte=today))
+    prev_journal = list(JournalEntry.objects.filter(owner=owner, entry_date__gte=prev_start, entry_date__lte=prev_end))
+
+    curr_symptoms = list(SymptomLog.objects.filter(owner=owner, started_at__date__gte=curr_start, started_at__date__lte=today))
+    prev_symptoms = list(SymptomLog.objects.filter(owner=owner, started_at__date__gte=prev_start, started_at__date__lte=prev_end))
+
+    improved: list[dict] = []
+    needs_attention: list[dict] = []
+    steady: list[dict] = []
+    missing_signals: list[str] = []
+
+    def _avg(entries, field):
+        vals = [float(getattr(e, field)) for e in entries if getattr(e, field) is not None]
+        return round(sum(vals) / len(vals), 1) if vals else None
+
+    for field, label, unit, min_delta in HIGHER_IS_BETTER_METRICS:
+        curr_val = _avg(curr_journal, field)
+        prev_val = _avg(prev_journal, field)
+        if curr_val is None:
+            missing_signals.append(label)
+            continue
+        if prev_val is None:
+            steady.append({"metric": label, "previous": None, "current": curr_val, "delta": None, "unit": unit, "direction": "baseline"})
+            continue
+        delta = round(curr_val - prev_val, 1)
+        item = {"metric": label, "previous": prev_val, "current": curr_val, "delta": delta, "unit": unit}
+        if delta >= min_delta:
+            improved.append({**item, "direction": "improved"})
+        elif delta <= -min_delta:
+            needs_attention.append({**item, "direction": "dropped"})
+        else:
+            steady.append({**item, "direction": "steady"})
+
+    for field, label, unit, min_delta in LOWER_IS_BETTER_METRICS:
+        curr_val = _avg(curr_journal, field)
+        prev_val = _avg(prev_journal, field)
+        if curr_val is None:
+            continue
+        if prev_val is None:
+            steady.append({"metric": label, "previous": None, "current": curr_val, "delta": None, "unit": unit, "direction": "baseline"})
+            continue
+        delta = round(curr_val - prev_val, 1)
+        item = {"metric": label, "previous": prev_val, "current": curr_val, "delta": delta, "unit": unit}
+        if delta <= -min_delta:
+            improved.append({**item, "direction": "improved"})
+        elif delta >= min_delta:
+            needs_attention.append({**item, "direction": "worsened"})
+        else:
+            steady.append({**item, "direction": "steady"})
+
+    # Symptom count (lower is better)
+    curr_sym_count = len(curr_symptoms)
+    prev_sym_count = len(prev_symptoms)
+    if curr_sym_count > 0 or prev_sym_count > 0:
+        delta = curr_sym_count - prev_sym_count
+        sym_item = {"metric": "Symptoms logged", "previous": prev_sym_count, "current": curr_sym_count, "delta": delta, "unit": "logs"}
+        if prev_sym_count > 0 and delta < 0:
+            improved.append({**sym_item, "direction": "improved"})
+        elif delta > 0:
+            needs_attention.append({**sym_item, "direction": "worsened"})
+        else:
+            steady.append({**sym_item, "direction": "steady"})
+
+    # User subjective feeling tags from JournalEntry.tags (e.g. "feeling:better")
+    feelings = []
+    for entry in curr_journal:
+        for tag in entry.tags or []:
+            if isinstance(tag, str) and tag.startswith("feeling:"):
+                feelings.append(tag.split(":", 1)[1].strip().lower())
+
+    latest_feeling = feelings[0] if feelings else None
+    mismatch_flags: list[str] = []
+    mismatch_messages: list[str] = []
+
+    if latest_feeling in {"worse", "severe"} and not needs_attention:
+        mismatch_flags.append("feels_worse_despite_stable_metrics")
+        mismatch_messages.append(
+            "Your logged numbers look steady or improving, yet you reported feeling "
+            f"{latest_feeling} — worth mentioning to your doctor."
+        )
+    elif latest_feeling == "better" and len(needs_attention) > len(improved):
+        mismatch_flags.append("feels_better_despite_worsening_metrics")
+        mismatch_messages.append(
+            "You reported feeling better overall, though a few logged metrics slipped this week — keep tracking both."
+        )
+
+    logged_dates = {e.entry_date for e in curr_journal} | {s.started_at.date() for s in curr_symptoms}
+
+    return {
+        "window": {
+            "current_start": curr_start.isoformat(),
+            "current_end": today.isoformat(),
+            "previous_start": prev_start.isoformat(),
+            "previous_end": prev_end.isoformat(),
+        },
+        "logged_days_this_week": len(logged_dates),
+        "improved": improved,
+        "needs_attention": needs_attention,
+        "steady": steady,
+        "missing_signals": missing_signals,
+        "user_feeling": latest_feeling,
+        "mismatch_flags": mismatch_flags,
+        "mismatch_messages": mismatch_messages,
+    }
 
 
 def _profile_context(profile: HealthProfile | None) -> dict:
