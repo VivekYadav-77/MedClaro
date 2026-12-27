@@ -428,3 +428,104 @@ class FamilyCareApiTests(APITestCase):
         self.assertIsNotNone(overview_res.data["medications"])
         self.assertIsNotNone(overview_res.data["symptoms"])
         self.assertIsNotNone(overview_res.data["weekly_progress"])
+        self.assertIn("care_brief", overview_res.data)
+        self.assertEqual(overview_res.data["care_brief"]["status"], "attention")
+
+    def test_duplicate_invite_email_mismatch_resend_presets_leave_archive_and_audit_filter(self):
+        loved_one, lo_client = self._create_second_user_client("loved-one", "loved@example.com")
+        stranger, stranger_client = self._create_second_user_client("other-person", "other@example.com")
+        circle = FamilyCircle.objects.create(owner=self.user, name="Close Family")
+
+        # Custom permissions at invite time
+        inv1 = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {
+                "display_name": "Loved One",
+                "email": loved_one.email,
+                "role": FamilyMembership.Role.CHILD,
+                "permissions": [PermissionGrant.Permission.EMERGENCY_PROFILE],
+            },
+            format="json",
+        )
+        self.assertEqual(inv1.status_code, 201)
+        tok1 = inv1.data["token"]
+        membership_id = inv1.data["membership"]["id"]
+
+        # Duplicate pending email blocked
+        dup = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {"display_name": "Dup", "email": loved_one.email, "role": FamilyMembership.Role.CAREGIVER},
+            format="json",
+        )
+        self.assertEqual(dup.status_code, 400)
+
+        # Mismatched email rejected on accept & decline
+        bad_accept = stranger_client.post(f"/api/v1/family-care/invitations/{tok1}/accept/")
+        self.assertEqual(bad_accept.status_code, 400)
+        bad_decline = stranger_client.post(f"/api/v1/family-care/invitations/{tok1}/decline/")
+        self.assertEqual(bad_decline.status_code, 400)
+
+        # Resend refreshes token
+        resend = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/members/{membership_id}/resend/"
+        )
+        self.assertEqual(resend.status_code, 200)
+        tok2 = resend.data["token"]
+        self.assertNotEqual(tok1, tok2)
+
+        # Correct recipient accepts new token
+        acc = lo_client.post(f"/api/v1/family-care/invitations/{tok2}/accept/")
+        self.assertEqual(acc.status_code, 200)
+
+        # Emergency-only care_brief stays strictly limited
+        ov_limited = lo_client.get(f"/api/v1/family-care/shared-with-me/{membership_id}/overview/")
+        self.assertEqual(ov_limited.status_code, 200)
+        self.assertEqual(ov_limited.data["care_brief"]["status"], "limited")
+        self.assertIsNotNone(ov_limited.data["emergency_profile"])
+        self.assertIsNone(ov_limited.data["reports"])
+
+        # Apply preset with 7-day expiry
+        preset_res = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/members/{membership_id}/apply-preset/",
+            {"preset": "doctor_visit", "expires_in_days": 7},
+            format="json",
+        )
+        self.assertEqual(preset_res.status_code, 200)
+        ov_doc = lo_client.get(f"/api/v1/family-care/shared-with-me/{membership_id}/overview/")
+        self.assertIsNotNone(ov_doc.data["reports"])
+        self.assertIsNone(ov_doc.data["journal"])
+
+        # Audit category filter
+        views_audit = self.client.get(f"/api/v1/family-care/circles/{circle.id}/audit/?category=views")
+        self.assertEqual(views_audit.status_code, 200)
+        self.assertTrue(all(ev["action"] == "viewed_shared_profile" for ev in views_audit.data))
+
+        perms_audit = self.client.get(
+            f"/api/v1/family-care/circles/{circle.id}/audit/?category=permissions"
+        )
+        self.assertEqual(perms_audit.status_code, 200)
+        self.assertTrue(any(ev["action"] == "permission_preset_applied" for ev in perms_audit.data))
+
+        # Loved one leaves circle cleanly
+        leave_res = lo_client.post(f"/api/v1/family-care/shared-with-me/{membership_id}/leave/")
+        self.assertEqual(leave_res.status_code, 200)
+        after_leave = lo_client.get(f"/api/v1/family-care/shared-with-me/{membership_id}/overview/")
+        self.assertEqual(after_leave.status_code, 403)
+
+        # Owner archives circle
+        arch_res = self.client.post(f"/api/v1/family-care/circles/{circle.id}/archive/")
+        self.assertEqual(arch_res.status_code, 200)
+        circles_list = self.client.get("/api/v1/family-care/circles/")
+        self.assertEqual(circles_list.data, [])
+
+    def test_hub_dashboard_surfaces_family_updates(self):
+        loved_one, lo_client = self._create_second_user_client("hub-rel", "hubrel@example.com")
+        circle = FamilyCircle.objects.create(owner=self.user, name="Hub Circle")
+        self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {"display_name": "Hub Rel", "email": loved_one.email, "role": FamilyMembership.Role.CHILD},
+            format="json",
+        )
+        dash = lo_client.get("/api/v1/health-hub/dashboard/")
+        self.assertEqual(dash.status_code, 200)
+        self.assertTrue(any(item["kind"] == "pending_invite" for item in dash.data["family_updates"]))

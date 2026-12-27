@@ -25,11 +25,20 @@ class PermissionToggleSerializer(serializers.Serializer):
     expires_in_days = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=365)
 
 
+class PermissionPresetSerializer(serializers.Serializer):
+    preset = serializers.ChoiceField(
+        choices=["emergency_only", "caregiver", "doctor_visit", "full_family", "pause_all"]
+    )
+    expires_in_days = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=365)
+
+
 class FamilyMembershipSerializer(serializers.ModelSerializer):
     permission_grants = PermissionGrantSerializer(many=True, read_only=True)
     invitation_token = serializers.SerializerMethodField()
     invitation_status = serializers.SerializerMethodField()
+    invitation_expired = serializers.SerializerMethodField()
     invite_path = serializers.SerializerMethodField()
+    last_viewed_at = serializers.SerializerMethodField()
 
     class Meta:
         model = FamilyMembership
@@ -46,7 +55,9 @@ class FamilyMembershipSerializer(serializers.ModelSerializer):
             "permission_grants",
             "invitation_token",
             "invitation_status",
+            "invitation_expired",
             "invite_path",
+            "last_viewed_at",
         ]
         read_only_fields = [
             "id",
@@ -58,7 +69,9 @@ class FamilyMembershipSerializer(serializers.ModelSerializer):
             "permission_grants",
             "invitation_token",
             "invitation_status",
+            "invitation_expired",
             "invite_path",
+            "last_viewed_at",
         ]
 
     def _get_invitation(self, obj):
@@ -75,9 +88,26 @@ class FamilyMembershipSerializer(serializers.ModelSerializer):
         invitation = self._get_invitation(obj)
         return invitation.status if invitation else None
 
+    def get_invitation_expired(self, obj):
+        invitation = self._get_invitation(obj)
+        if not invitation:
+            return False
+        return invitation.status == FamilyInvitation.Status.EXPIRED or (
+            invitation.status == FamilyInvitation.Status.PENDING and invitation.expires_at <= timezone.now()
+        )
+
     def get_invite_path(self, obj):
         token = self.get_invitation_token(obj)
         return f"/family?invite={token}" if token else None
+
+    def get_last_viewed_at(self, obj):
+        last_view = (
+            obj.audit_events.filter(action="viewed_shared_profile")
+            .order_by("-created_at")
+            .values_list("created_at", flat=True)
+            .first()
+        )
+        return last_view
 
 
 class FamilyCircleSerializer(serializers.ModelSerializer):
@@ -103,6 +133,10 @@ class InviteMemberSerializer(serializers.Serializer):
     email = serializers.EmailField(required=False, allow_blank=True)
     role = serializers.ChoiceField(choices=FamilyMembership.Role.choices)
     expires_in_days = serializers.IntegerField(required=False, min_value=1, max_value=90, default=14)
+    permissions = serializers.ListField(
+        child=serializers.ChoiceField(choices=PermissionGrant.Permission.choices),
+        required=False,
+    )
 
 
 class FamilyInvitationSerializer(serializers.ModelSerializer):

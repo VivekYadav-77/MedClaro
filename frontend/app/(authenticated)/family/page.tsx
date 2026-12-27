@@ -6,7 +6,9 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
+  Archive,
   ArrowLeft,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
@@ -14,17 +16,21 @@ import {
   Copy,
   Droplets,
   ExternalLink,
+  Eye,
   FileHeart,
-  HeartPulse,
   History,
   Loader2,
   Lock,
+  LogOut,
   Mail,
+  Pencil,
   Phone,
   Pill,
   Plus,
   Printer,
   QrCode,
+  RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Stethoscope,
@@ -71,6 +77,8 @@ type RoleKey =
   | "caregiver"
   | "emergency_contact";
 
+type PresetKey = "emergency_only" | "caregiver" | "doctor_visit" | "full_family" | "pause_all";
+type AuditCategory = "all" | "views" | "permissions" | "invites";
 type TabKey = "circle" | "shared" | "summary" | "emergency";
 
 type PermissionGrant = {
@@ -94,7 +102,9 @@ type Membership = {
   permission_grants: PermissionGrant[];
   invitation_token?: string | null;
   invitation_status?: string | null;
+  invitation_expired?: boolean;
   invite_path?: string | null;
+  last_viewed_at?: string | null;
 };
 
 type FamilyCircle = {
@@ -154,6 +164,23 @@ type SharedPersonCard = {
   last_updated: string;
 };
 
+type EmergencyProfile = {
+  patient_name?: string;
+  age?: number | null;
+  gender?: string;
+  blood_group?: string;
+  allergies?: Array<{ name: string; reaction?: string; severity?: string }>;
+  current_medicines?: Array<{ brand_name: string; active_ingredient?: string; strength?: string }>;
+  known_diseases?: Array<{ name: string; status?: string }>;
+  emergency_contacts?: Array<{
+    name: string;
+    relation?: string;
+    phone?: string;
+    email?: string;
+    is_primary?: boolean;
+  }>;
+};
+
 type SharedOverview = {
   membership_id: number;
   circle_name: string;
@@ -161,6 +188,12 @@ type SharedOverview = {
   role: RoleKey;
   allowed_permissions: PermissionKey[];
   viewed_at: string;
+  care_brief?: {
+    status: "attention" | "steady" | "limited";
+    headline: string;
+    summary: string;
+    highlights: string[];
+  };
   profile: {
     identity: {
       username: string;
@@ -342,23 +375,6 @@ type DoctorSummary = {
   };
 };
 
-type EmergencyProfile = {
-  patient_name?: string;
-  age?: number | null;
-  gender?: string;
-  blood_group?: string;
-  allergies?: Array<{ name: string; reaction?: string; severity?: string }>;
-  current_medicines?: Array<{ brand_name: string; active_ingredient?: string; strength?: string }>;
-  known_diseases?: Array<{ name: string; status?: string }>;
-  emergency_contacts?: Array<{
-    name: string;
-    relation?: string;
-    phone?: string;
-    email?: string;
-    is_primary?: boolean;
-  }>;
-};
-
 type EmergencyShare = {
   id: number;
   label: string;
@@ -403,6 +419,21 @@ const ROLE_DEFAULT_PREVIEW: Record<Exclude<RoleKey, "owner">, PermissionKey[]> =
   caregiver: ["profile", "medications", "symptoms", "emergency_profile"],
   emergency_contact: ["emergency_profile"]
 };
+
+const PRESET_OPTIONS: Array<{ key: PresetKey; label: string; tone?: "danger" }> = [
+  { key: "emergency_only", label: "Emergency only" },
+  { key: "caregiver", label: "Caregiver" },
+  { key: "doctor_visit", label: "Doctor visit" },
+  { key: "full_family", label: "Full family" },
+  { key: "pause_all", label: "Pause all", tone: "danger" }
+];
+
+const EXPIRY_OPTIONS: Array<{ days: number | null; label: string }> = [
+  { days: null, label: "No expiry" },
+  { days: 1, label: "24h" },
+  { days: 7, label: "7 days" },
+  { days: 30, label: "30 days" }
+];
 
 const DURATION_OPTIONS = [
   { hours: 6, label: "6 hours" },
@@ -486,6 +517,7 @@ function FamilyCareContent() {
   const [circles, setCircles] = useState<FamilyCircle[]>([]);
   const [selectedCircleId, setSelectedCircleId] = useState<number | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [auditCategory, setAuditCategory] = useState<AuditCategory>("all");
   const [pendingInvites, setPendingInvites] = useState<PendingInvite[]>([]);
   const [urlInvitePreview, setUrlInvitePreview] = useState<InvitePreview | null>(null);
   const [sharedList, setSharedList] = useState<SharedPersonCard[]>([]);
@@ -505,12 +537,16 @@ function FamilyCareContent() {
 
   // UI state
   const [expandedMemberId, setExpandedMemberId] = useState<number | null>(null);
+  const [presetExpiryDays, setPresetExpiryDays] = useState<number | null>(null);
+  const [applyingPresetFor, setApplyingPresetFor] = useState<number | null>(null);
+  const [resendingFor, setResendingFor] = useState<number | null>(null);
   const [togglingKey, setTogglingKey] = useState<string>("");
   const [auditOpen, setAuditOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string>("");
 
   // Modals
   const [circleModalOpen, setCircleModalOpen] = useState(false);
+  const [editingCircle, setEditingCircle] = useState<FamilyCircle | null>(null);
   const [circleName, setCircleName] = useState("");
   const [circleDesc, setCircleDesc] = useState("");
   const [savingCircle, setSavingCircle] = useState(false);
@@ -519,9 +555,12 @@ function FamilyCareContent() {
   const [inviteName, setInviteName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Exclude<RoleKey, "owner">>("caregiver");
+  const [invitePerms, setInvitePerms] = useState<PermissionKey[]>(ROLE_DEFAULT_PREVIEW.caregiver);
   const [sendingInvite, setSendingInvite] = useState(false);
 
   const [revokeMemberTarget, setRevokeMemberTarget] = useState<Membership | null>(null);
+  const [archiveCircleTarget, setArchiveCircleTarget] = useState<FamilyCircle | null>(null);
+  const [leaveTarget, setLeaveTarget] = useState<SharedOverview | null>(null);
   const [revokeShareTarget, setRevokeShareTarget] = useState<EmergencyShare | null>(null);
   const [inviteActionLoading, setInviteActionLoading] = useState<string>("");
 
@@ -554,47 +593,47 @@ function FamilyCareContent() {
       setSelectedCircleId((prev) =>
         prev && circlesRes.value.some((c) => c.id === prev) ? prev : circlesRes.value[0]?.id ?? null
       );
-    } else {
-      failed.push("care circles");
-    }
+    } else failed.push("care circles");
 
-    if (pendingRes.status === "fulfilled") {
-      setPendingInvites(pendingRes.value);
-    } else {
-      failed.push("pending invitations");
-    }
+    if (pendingRes.status === "fulfilled") setPendingInvites(pendingRes.value);
+    else failed.push("pending invitations");
 
-    if (sharedRes.status === "fulfilled") {
-      setSharedList(sharedRes.value);
-    } else {
-      failed.push("shared profiles");
-    }
+    if (sharedRes.status === "fulfilled") setSharedList(sharedRes.value);
+    else failed.push("shared profiles");
 
     if (summariesRes.status === "fulfilled") {
       setSummaries(summariesRes.value);
       setSelectedSummaryId((prev) =>
         prev && summariesRes.value.some((s) => s.id === prev) ? prev : summariesRes.value[0]?.id ?? null
       );
-    } else {
-      failed.push("doctor summaries");
-    }
+    } else failed.push("doctor summaries");
 
-    if (sharesRes.status === "fulfilled") {
-      setEmergencyShares(sharesRes.value);
-    } else {
-      failed.push("emergency cards");
-    }
+    if (sharesRes.status === "fulfilled") setEmergencyShares(sharesRes.value);
+    else failed.push("emergency cards");
 
-    if (previewRes.status === "fulfilled") {
-      setEmergencyPreview(previewRes.value);
-    } else {
-      failed.push("emergency preview");
-    }
+    if (previewRes.status === "fulfilled") setEmergencyPreview(previewRes.value);
+    else failed.push("emergency preview");
 
     if (failed.length) {
       setError(`Could not load ${failed.join(", ")}. Please refresh or try again.`);
     }
   }, []);
+
+  const loadAudit = useCallback(
+    async (authToken: string, circleId: number, category: AuditCategory) => {
+      try {
+        const query = category === "all" ? "" : `?category=${category}`;
+        const events = await apiGet<AuditEvent[]>(
+          `/family-care/circles/${circleId}/audit/${query}`,
+          authToken
+        );
+        setAuditEvents(events);
+      } catch {
+        setAuditEvents([]);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!isReady) return;
@@ -608,7 +647,6 @@ function FamilyCareContent() {
       .finally(() => setLoading(false));
   }, [isReady, token, loadAll]);
 
-  // Load invite preview when URL contains ?invite=TOKEN
   useEffect(() => {
     if (!token || !inviteQueryToken) {
       setUrlInvitePreview(null);
@@ -625,28 +663,22 @@ function FamilyCareContent() {
           setUrlInvitePreview(null);
           setError(
             preview.is_expired
-              ? "That invitation link has expired."
+              ? "That invitation link has expired. Ask the sender to refresh it."
               : "That invitation is no longer pending."
           );
         }
       })
-      .catch(() => {
-        setUrlInvitePreview(null);
-      });
+      .catch(() => setUrlInvitePreview(null));
   }, [token, inviteQueryToken]);
 
-  // Load audit events when selected circle changes
   useEffect(() => {
     if (!token || !activeCircle) {
       setAuditEvents([]);
       return;
     }
-    apiGet<AuditEvent[]>(`/family-care/circles/${activeCircle.id}/audit/`, token)
-      .then(setAuditEvents)
-      .catch(() => setAuditEvents([]));
-  }, [token, activeCircle?.id]);
+    void loadAudit(token, activeCircle.id, auditCategory);
+  }, [token, activeCircle?.id, auditCategory, loadAudit]);
 
-  // Load shared overview when selecting a loved one
   async function openSharedPerson(membershipId: number) {
     if (!token) return;
     setSelectedSharedId(membershipId);
@@ -682,28 +714,79 @@ function FamilyCareContent() {
     }
   }
 
-  async function handleCreateCircle(event: FormEvent) {
+  function openNewCircleModal() {
+    setEditingCircle(null);
+    setCircleName("");
+    setCircleDesc("");
+    setCircleModalOpen(true);
+  }
+
+  function openEditCircleModal(circle: FamilyCircle) {
+    setEditingCircle(circle);
+    setCircleName(circle.name);
+    setCircleDesc(circle.description || "");
+    setCircleModalOpen(true);
+  }
+
+  async function handleSaveCircle(event: FormEvent) {
     event.preventDefault();
     if (!token || !circleName.trim()) return;
     setSavingCircle(true);
     setError("");
     try {
-      const created = await apiJson<FamilyCircle>("/family-care/circles/", {
-        method: "POST",
-        token,
-        body: { name: circleName.trim(), description: circleDesc.trim() }
-      });
+      if (editingCircle) {
+        await apiJson<FamilyCircle>(`/family-care/circles/${editingCircle.id}/`, {
+          method: "PATCH",
+          token,
+          body: { name: circleName.trim(), description: circleDesc.trim() }
+        });
+        flashNotice("Care circle updated.");
+      } else {
+        const created = await apiJson<FamilyCircle>("/family-care/circles/", {
+          method: "POST",
+          token,
+          body: { name: circleName.trim(), description: circleDesc.trim() }
+        });
+        setSelectedCircleId(created.id);
+        flashNotice(`Created "${created.name}".`);
+      }
       setCircleModalOpen(false);
+      setEditingCircle(null);
       setCircleName("");
       setCircleDesc("");
       await loadAll(token);
-      setSelectedCircleId(created.id);
-      flashNotice(`Created "${created.name}".`);
     } catch (err) {
-      setError(extractApiError(err, "Could not create care circle."));
+      setError(extractApiError(err, "Could not save care circle."));
     } finally {
       setSavingCircle(false);
     }
+  }
+
+  async function handleArchiveCircle() {
+    if (!token || !archiveCircleTarget) return;
+    setError("");
+    try {
+      await apiJson(`/family-care/circles/${archiveCircleTarget.id}/archive/`, {
+        method: "POST",
+        token
+      });
+      setArchiveCircleTarget(null);
+      await loadAll(token);
+      flashNotice("Care circle archived.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not archive care circle."));
+    }
+  }
+
+  function handleRoleChange(nextRole: Exclude<RoleKey, "owner">) {
+    setInviteRole(nextRole);
+    setInvitePerms(ROLE_DEFAULT_PREVIEW[nextRole]);
+  }
+
+  function toggleInvitePerm(perm: PermissionKey) {
+    setInvitePerms((prev) =>
+      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
+    );
   }
 
   async function handleInviteMember(event: FormEvent) {
@@ -721,7 +804,8 @@ function FamilyCareContent() {
             display_name: inviteName.trim(),
             email: inviteEmail.trim(),
             role: inviteRole,
-            expires_in_days: 14
+            expires_in_days: 14,
+            permissions: invitePerms
           }
         }
       );
@@ -729,17 +813,41 @@ function FamilyCareContent() {
       setInviteName("");
       setInviteEmail("");
       setInviteRole("caregiver");
+      setInvitePerms(ROLE_DEFAULT_PREVIEW.caregiver);
       await loadAll(token);
       const fullUrl =
         typeof window !== "undefined"
           ? `${window.location.origin}${invitation.invite_path}`
           : invitation.invite_path;
       await navigator.clipboard?.writeText(fullUrl).catch(() => undefined);
-      flashNotice("Invitation created and link copied! Share it with your loved one.");
+      flashNotice("Invitation sent and link copied! Share it with your loved one.");
     } catch (err) {
       setError(extractApiError(err, "Could not send invitation."));
     } finally {
       setSendingInvite(false);
+    }
+  }
+
+  async function handleResendInvite(circleId: number, membership: Membership) {
+    if (!token) return;
+    setResendingFor(membership.id);
+    setError("");
+    try {
+      const invitation = await apiJson<{ invite_path: string }>(
+        `/family-care/circles/${circleId}/members/${membership.id}/resend/`,
+        { method: "POST", token }
+      );
+      await loadAll(token);
+      const fullUrl =
+        typeof window !== "undefined"
+          ? `${window.location.origin}${invitation.invite_path}`
+          : invitation.invite_path;
+      await navigator.clipboard?.writeText(fullUrl).catch(() => undefined);
+      flashNotice(`Fresh invite link copied for ${membership.display_name}.`);
+    } catch (err) {
+      setError(extractApiError(err, "Could not refresh invitation link."));
+    } finally {
+      setResendingFor(null);
     }
   }
 
@@ -795,7 +903,6 @@ function FamilyCareContent() {
     setTogglingKey(key);
     setError("");
 
-    // Optimistic update
     setCircles((prev) =>
       prev.map((circle) =>
         circle.id !== circleId
@@ -831,14 +938,14 @@ function FamilyCareContent() {
         {
           method: "POST",
           token,
-          body: { permission, is_allowed: nextAllowed }
+          body: {
+            permission,
+            is_allowed: nextAllowed,
+            expires_in_days: nextAllowed ? presetExpiryDays : null
+          }
         }
       );
-      const updatedAudit = await apiGet<AuditEvent[]>(
-        `/family-care/circles/${circleId}/audit/`,
-        token
-      );
-      setAuditEvents(updatedAudit);
+      await Promise.all([loadAll(token), loadAudit(token, circleId, auditCategory)]);
       flashNotice(
         `${nextAllowed ? "Enabled" : "Hidden"} ${permission.replaceAll("_", " ")} for ${membership.display_name}.`
       );
@@ -847,6 +954,35 @@ function FamilyCareContent() {
       await loadAll(token);
     } finally {
       setTogglingKey("");
+    }
+  }
+
+  async function handleApplyPreset(circleId: number, membership: Membership, preset: PresetKey) {
+    if (!token) return;
+    setApplyingPresetFor(membership.id);
+    setError("");
+    try {
+      await apiJson(
+        `/family-care/circles/${circleId}/members/${membership.id}/apply-preset/`,
+        {
+          method: "POST",
+          token,
+          body: {
+            preset,
+            expires_in_days: preset === "pause_all" ? null : presetExpiryDays
+          }
+        }
+      );
+      await Promise.all([loadAll(token), loadAudit(token, circleId, auditCategory)]);
+      flashNotice(
+        preset === "pause_all"
+          ? `Paused all sharing for ${membership.display_name}.`
+          : `Applied "${preset.replaceAll("_", " ")}" preset to ${membership.display_name}.`
+      );
+    } catch (err) {
+      setError(extractApiError(err, "Could not apply permission preset."));
+    } finally {
+      setApplyingPresetFor(null);
     }
   }
 
@@ -863,6 +999,24 @@ function FamilyCareContent() {
       flashNotice("Access revoked immediately.");
     } catch (err) {
       setError(extractApiError(err, "Could not revoke member."));
+    }
+  }
+
+  async function handleLeaveCircle() {
+    if (!token || !leaveTarget) return;
+    setError("");
+    try {
+      await apiJson(`/family-care/shared-with-me/${leaveTarget.membership_id}/leave/`, {
+        method: "POST",
+        token
+      });
+      setLeaveTarget(null);
+      setSelectedSharedId(null);
+      setSharedOverview(null);
+      await loadAll(token);
+      flashNotice("You have left this care circle.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not leave care circle."));
     }
   }
 
@@ -959,8 +1113,39 @@ function FamilyCareContent() {
         .join(" ")
     : "";
 
+  const sharedSpeakText = sharedOverview?.care_brief
+    ? [
+        sharedOverview.care_brief.headline,
+        sharedOverview.care_brief.summary,
+        ...sharedOverview.care_brief.highlights
+      ]
+        .filter(Boolean)
+        .join(". ")
+    : "";
+
+  const activeViewersCount = activeCircle
+    ? activeCircle.memberships.filter((m) => m.status === "active" && m.role !== "owner").length
+    : 0;
+  const pendingMemberCount = activeCircle
+    ? activeCircle.memberships.filter((m) => m.status === "invited").length
+    : 0;
+  const mostRecentView = activeCircle
+    ? activeCircle.memberships
+        .map((m) => m.last_viewed_at)
+        .filter((v): v is string => Boolean(v))
+        .sort()
+        .reverse()[0] ?? null
+    : null;
+
   const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
-    { key: "circle", label: "Care Circle", count: circles.reduce((n, c) => n + c.memberships.filter((m) => m.status !== "revoked").length, 0) },
+    {
+      key: "circle",
+      label: "Care Circle",
+      count: circles.reduce(
+        (n, c) => n + c.memberships.filter((m) => m.status !== "revoked").length,
+        0
+      )
+    },
     { key: "shared", label: "Shared With Me", count: sharedList.length },
     { key: "summary", label: "Doctor Summary", count: summaries.length },
     { key: "emergency", label: "Emergency Card", count: activeShares.length }
@@ -969,9 +1154,9 @@ function FamilyCareContent() {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-5xl space-y-6 px-4 py-8 sm:px-6 lg:px-8 print:max-w-none print:p-0">
       {/* Header */}
-      <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between print:hidden">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wider text-claro-mint">
             Connected Care
@@ -980,7 +1165,7 @@ function FamilyCareContent() {
             Family & Care Sharing
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-600">
-            Keep trusted family members or doctors in the loop with granular privacy controls, AI pre-visit briefs, and a scannable emergency card.
+            Keep trusted family members or doctors in the loop with time-limited privacy controls, AI pre-visit briefs, and a scannable emergency card.
           </p>
         </div>
 
@@ -988,7 +1173,7 @@ function FamilyCareContent() {
           <button
             className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"
             type="button"
-            onClick={() => setCircleModalOpen(true)}
+            onClick={openNewCircleModal}
           >
             <Plus className="h-4 w-4" aria-hidden />
             New Circle
@@ -997,7 +1182,11 @@ function FamilyCareContent() {
             <button
               className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
               type="button"
-              onClick={() => setInviteModalOpen(true)}
+              onClick={() => {
+                setInviteRole("caregiver");
+                setInvitePerms(ROLE_DEFAULT_PREVIEW.caregiver);
+                setInviteModalOpen(true);
+              }}
             >
               <UserPlus className="h-4 w-4" aria-hidden />
               Invite Loved One
@@ -1007,12 +1196,14 @@ function FamilyCareContent() {
       </header>
 
       {/* Alerts */}
-      {error ? <InlineValidation>{error}</InlineValidation> : null}
-      {notice ? <SuccessLine>{notice}</SuccessLine> : null}
+      <div className="print:hidden">
+        {error ? <InlineValidation>{error}</InlineValidation> : null}
+        {notice ? <SuccessLine>{notice}</SuccessLine> : null}
+      </div>
 
-      {/* Incoming Invite Banner (from URL ?invite=... or email discovery) */}
+      {/* Incoming Invite Banner */}
       {urlInvitePreview ? (
-        <section className="rounded-3xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm">
+        <section className="rounded-3xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm print:hidden">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
               <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-claro-blue text-white">
@@ -1059,7 +1250,7 @@ function FamilyCareContent() {
         .filter((inv) => inv.token !== urlInvitePreview?.token)
         .map((inv) => (
           <section
-            className="rounded-3xl border border-emerald-200 bg-emerald-50/60 p-5 shadow-sm"
+            className="rounded-3xl border border-emerald-200 bg-emerald-50/60 p-5 shadow-sm print:hidden"
             key={inv.token}
           >
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -1105,9 +1296,9 @@ function FamilyCareContent() {
           </section>
         ))}
 
-      {/* Calm underline tabs */}
+      {/* Underline tabs */}
       <nav
-        className="flex gap-6 overflow-x-auto border-b border-slate-200"
+        className="flex gap-6 overflow-x-auto border-b border-slate-200 print:hidden"
         role="tablist"
         aria-label="Family care sections"
       >
@@ -1156,12 +1347,12 @@ function FamilyCareContent() {
                 Create your first Care Circle
               </h2>
               <p className="mx-auto mt-1.5 max-w-md text-sm leading-6 text-slate-600">
-                Invite a parent, partner, caregiver, or doctor and choose exactly which health areas they can view. You can revoke access anytime.
+                Invite a parent, partner, caregiver, or doctor and choose exactly which health areas they can view. You can pause or revoke access anytime.
               </p>
               <button
                 className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700"
                 type="button"
-                onClick={() => setCircleModalOpen(true)}
+                onClick={openNewCircleModal}
               >
                 <Plus className="h-4 w-4" aria-hidden />
                 Create Care Circle
@@ -1169,7 +1360,6 @@ function FamilyCareContent() {
             </div>
           ) : (
             <>
-              {/* Circle Switcher */}
               {circles.length > 1 ? (
                 <div className="flex flex-wrap gap-2">
                   {circles.map((circle) => (
@@ -1192,19 +1382,57 @@ function FamilyCareContent() {
 
               {activeCircle ? (
                 <div className="space-y-4">
-                  <div className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
-                    <div>
-                      <h2 className="text-lg font-semibold text-slate-900">{activeCircle.name}</h2>
-                      <p className="mt-0.5 text-sm text-slate-500">
-                        {activeCircle.description || "Private circle controlled solely by you."}
-                      </p>
+                  {/* Circle Header + Privacy Snapshot */}
+                  <div className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <h2 className="text-lg font-semibold text-slate-900">{activeCircle.name}</h2>
+                        <p className="mt-0.5 text-sm text-slate-500">
+                          {activeCircle.description || "Private circle controlled solely by you."}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditCircleModal(activeCircle)}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setArchiveCircleTarget(activeCircle)}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:bg-rose-50 hover:text-rose-700"
+                        >
+                          <Archive className="h-3.5 w-3.5" aria-hidden />
+                          Archive
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
-                      <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden />
-                      <span>
-                        {activeCircle.memberships.filter((m) => m.status === "active").length} active ·{" "}
-                        {activeCircle.memberships.filter((m) => m.status === "invited").length} pending
-                      </span>
+
+                    <div className="mt-4 grid gap-2.5 border-t border-slate-100 pt-4 sm:grid-cols-3">
+                      <div className="flex items-center gap-2.5 rounded-2xl bg-slate-50 px-3.5 py-2.5">
+                        <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden />
+                        <span className="text-xs text-slate-600">
+                          <strong className="text-slate-900">{activeViewersCount}</strong> active viewer{activeViewersCount === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5 rounded-2xl bg-slate-50 px-3.5 py-2.5">
+                        <Mail className="h-4 w-4 text-amber-600" aria-hidden />
+                        <span className="text-xs text-slate-600">
+                          <strong className="text-slate-900">{pendingMemberCount}</strong> pending invite{pendingMemberCount === 1 ? "" : "s"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5 rounded-2xl bg-slate-50 px-3.5 py-2.5">
+                        <Eye className="h-4 w-4 text-claro-blue" aria-hidden />
+                        <span className="truncate text-xs text-slate-600">
+                          Last viewed:{" "}
+                          <strong className="text-slate-900">
+                            {mostRecentView ? formatLocalDate(mostRecentView) : "Not yet"}
+                          </strong>
+                        </span>
+                      </div>
                     </div>
                   </div>
 
@@ -1214,12 +1442,14 @@ function FamilyCareContent() {
                       const isOwner = member.role === "owner";
                       const isRevoked = member.status === "revoked";
                       const isExpanded = expandedMemberId === member.id;
-                      const allowedMap = new Map(
-                        member.permission_grants.map((g) => [g.permission, g.is_allowed])
+                      const grantMap = new Map(
+                        member.permission_grants.map((g) => [g.permission, g])
                       );
-                      const allowedCount = PERMISSION_META.filter((p) =>
-                        allowedMap.get(p.key)
-                      ).length;
+                      const allowedCount = PERMISSION_META.filter((p) => {
+                        const g = grantMap.get(p.key);
+                        if (!g || !g.is_allowed) return false;
+                        return !g.expires_at || new Date(g.expires_at) > new Date();
+                      }).length;
                       const fullInviteUrl = member.invite_path
                         ? `${origin}${member.invite_path}`
                         : "";
@@ -1229,9 +1459,7 @@ function FamilyCareContent() {
                           key={member.id}
                           className={cn(
                             "rounded-3xl border bg-white p-5 shadow-sm transition",
-                            isRevoked
-                              ? "border-slate-200/60 opacity-65"
-                              : "border-slate-200/80"
+                            isRevoked ? "border-slate-200/60 opacity-65" : "border-slate-200/80"
                           )}
                         >
                           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -1264,27 +1492,31 @@ function FamilyCareContent() {
                                   >
                                     {member.status}
                                   </span>
+                                  {member.invitation_expired ? (
+                                    <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200">
+                                      Link expired
+                                    </span>
+                                  ) : null}
                                 </div>
                                 <p className="mt-0.5 text-xs text-slate-500">
                                   {member.email || "No email provided"} ·{" "}
                                   {isOwner
                                     ? "Full control"
                                     : `${allowedCount} of ${PERMISSION_META.length} areas allowed`}
+                                  {member.last_viewed_at
+                                    ? ` · Last viewed ${formatDateTime(member.last_viewed_at)}`
+                                    : ""}
                                 </p>
                               </div>
                             </div>
 
                             {!isOwner && !isRevoked ? (
                               <div className="flex flex-wrap items-center gap-2">
-                                {member.status === "invited" && fullInviteUrl ? (
+                                {member.status === "invited" && fullInviteUrl && !member.invitation_expired ? (
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      void copyText(
-                                        `inv-${member.id}`,
-                                        fullInviteUrl,
-                                        "Invite link"
-                                      )
+                                      void copyText(`inv-${member.id}`, fullInviteUrl, "Invite link")
                                     }
                                     className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100"
                                   >
@@ -1293,14 +1525,27 @@ function FamilyCareContent() {
                                     ) : (
                                       <Copy className="h-3.5 w-3.5" aria-hidden />
                                     )}
-                                    Copy Invite Link
+                                    Copy Link
+                                  </button>
+                                ) : null}
+                                {member.status === "invited" ? (
+                                  <button
+                                    type="button"
+                                    disabled={resendingFor === member.id}
+                                    onClick={() => void handleResendInvite(activeCircle.id, member)}
+                                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                                  >
+                                    {resendingFor === member.id ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                                    ) : (
+                                      <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+                                    )}
+                                    Refresh Link
                                   </button>
                                 ) : null}
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    setExpandedMemberId(isExpanded ? null : member.id)
-                                  }
+                                  onClick={() => setExpandedMemberId(isExpanded ? null : member.id)}
                                   className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                                 >
                                   <Lock className="h-3.5 w-3.5" aria-hidden />
@@ -1320,60 +1565,127 @@ function FamilyCareContent() {
                                   Remove
                                 </button>
                               </div>
+                            ) : !isOwner && isRevoked ? (
+                              <button
+                                type="button"
+                                disabled={resendingFor === member.id}
+                                onClick={() => void handleResendInvite(activeCircle.id, member)}
+                                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+                                Re-invite
+                              </button>
                             ) : null}
                           </div>
 
-                          {/* Expandable Live Permission Switches */}
+                          {/* Expandable Live Permission Panel with Presets & Expiry */}
                           {isExpanded && !isOwner && !isRevoked ? (
-                            <div className="mt-4 grid gap-2.5 border-t border-slate-100 pt-4 sm:grid-cols-2">
-                              {PERMISSION_META.map((perm) => {
-                                const enabled = Boolean(allowedMap.get(perm.key));
-                                const busy = togglingKey === `${member.id}:${perm.key}`;
-                                return (
-                                  <button
-                                    key={perm.key}
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      void handleTogglePermission(
-                                        activeCircle.id,
-                                        member,
-                                        perm.key,
-                                        !enabled
-                                      )
-                                    }
-                                    className={cn(
-                                      "flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition",
-                                      enabled
-                                        ? "border-emerald-200 bg-emerald-50/40"
-                                        : "border-slate-200/80 bg-slate-50/50 hover:bg-slate-50"
-                                    )}
-                                  >
-                                    <div>
-                                      <p className="text-xs font-semibold text-slate-900">
-                                        {perm.label}
-                                      </p>
-                                      <p className="text-[11px] text-slate-500">
-                                        {perm.description}
-                                      </p>
-                                    </div>
-                                    <span
+                            <div className="mt-4 space-y-4 border-t border-slate-100 pt-4">
+                              <div className="flex flex-col gap-3 rounded-2xl bg-slate-50 p-3.5 lg:flex-row lg:items-center lg:justify-between">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                                    Presets:
+                                  </span>
+                                  {PRESET_OPTIONS.map((preset) => (
+                                    <button
+                                      key={preset.key}
+                                      type="button"
+                                      disabled={applyingPresetFor === member.id}
+                                      onClick={() =>
+                                        void handleApplyPreset(activeCircle.id, member, preset.key)
+                                      }
                                       className={cn(
-                                        "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition",
-                                        enabled ? "bg-emerald-600" : "bg-slate-300"
+                                        "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50",
+                                        preset.tone === "danger"
+                                          ? "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
+                                          : "border-slate-200 bg-white text-slate-700 hover:border-claro-blue hover:text-claro-blue"
                                       )}
-                                      aria-hidden
                                     >
+                                      {preset.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                                    Duration:
+                                  </span>
+                                  {EXPIRY_OPTIONS.map((opt) => (
+                                    <button
+                                      key={String(opt.days)}
+                                      type="button"
+                                      onClick={() => setPresetExpiryDays(opt.days)}
+                                      className={cn(
+                                        "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition",
+                                        presetExpiryDays === opt.days
+                                          ? "border-claro-blue bg-claro-blue text-white"
+                                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                                      )}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="grid gap-2.5 sm:grid-cols-2">
+                                {PERMISSION_META.map((perm) => {
+                                  const grant = grantMap.get(perm.key);
+                                  const isExpiredGrant =
+                                    grant?.expires_at && new Date(grant.expires_at) <= new Date();
+                                  const enabled = Boolean(grant?.is_allowed && !isExpiredGrant);
+                                  const busy = togglingKey === `${member.id}:${perm.key}`;
+                                  return (
+                                    <button
+                                      key={perm.key}
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void handleTogglePermission(
+                                          activeCircle.id,
+                                          member,
+                                          perm.key,
+                                          !enabled
+                                        )
+                                      }
+                                      className={cn(
+                                        "flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition",
+                                        enabled
+                                          ? "border-emerald-200 bg-emerald-50/40"
+                                          : "border-slate-200/80 bg-slate-50/50 hover:bg-slate-50"
+                                      )}
+                                    >
+                                      <div>
+                                        <p className="text-xs font-semibold text-slate-900">
+                                          {perm.label}
+                                        </p>
+                                        <p className="text-[11px] text-slate-500">
+                                          {perm.description}
+                                        </p>
+                                        {enabled && grant?.expires_at ? (
+                                          <p className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700">
+                                            <Clock className="h-3 w-3" aria-hidden />
+                                            Until {formatLocalDate(grant.expires_at)}
+                                          </p>
+                                        ) : null}
+                                      </div>
                                       <span
                                         className={cn(
-                                          "inline-block h-4 w-4 transform rounded-full bg-white shadow transition",
-                                          enabled ? "translate-x-6" : "translate-x-1"
+                                          "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition",
+                                          enabled ? "bg-emerald-600" : "bg-slate-300"
                                         )}
-                                      />
-                                    </span>
-                                  </button>
-                                );
-                              })}
+                                        aria-hidden
+                                      >
+                                        <span
+                                          className={cn(
+                                            "inline-block h-4 w-4 transform rounded-full bg-white shadow transition",
+                                            enabled ? "translate-x-6" : "translate-x-1"
+                                          )}
+                                        />
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             </div>
                           ) : null}
                         </article>
@@ -1381,7 +1693,7 @@ function FamilyCareContent() {
                     })}
                   </div>
 
-                  {/* Collapsible Audit Log */}
+                  {/* Filterable Collapsible Audit Log */}
                   <div className="rounded-3xl border border-slate-200/80 bg-white shadow-sm">
                     <button
                       type="button"
@@ -1402,10 +1714,29 @@ function FamilyCareContent() {
                       )}
                     </button>
                     {auditOpen ? (
-                      <div className="border-t border-slate-100 px-5 py-4">
+                      <div className="space-y-3 border-t border-slate-100 px-5 py-4">
+                        <div className="flex flex-wrap gap-1.5">
+                          {(["all", "views", "permissions", "invites"] as AuditCategory[]).map(
+                            (cat) => (
+                              <button
+                                key={cat}
+                                type="button"
+                                onClick={() => setAuditCategory(cat)}
+                                className={cn(
+                                  "rounded-full px-3 py-1 text-xs font-semibold capitalize transition",
+                                  auditCategory === cat
+                                    ? "bg-claro-blue text-white"
+                                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                )}
+                              >
+                                {cat}
+                              </button>
+                            )
+                          )}
+                        </div>
                         {auditEvents.length ? (
                           <ul className="divide-y divide-slate-100">
-                            {auditEvents.slice(0, 15).map((ev) => (
+                            {auditEvents.slice(0, 20).map((ev) => (
                               <li
                                 key={ev.id}
                                 className="flex flex-col gap-0.5 py-2.5 text-sm first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
@@ -1418,7 +1749,7 @@ function FamilyCareContent() {
                             ))}
                           </ul>
                         ) : (
-                          <p className="text-sm text-slate-500">No access activity yet.</p>
+                          <p className="text-sm text-slate-500">No matching activity yet.</p>
                         )}
                       </div>
                     ) : null}
@@ -1435,17 +1766,39 @@ function FamilyCareContent() {
         <div className="space-y-5">
           {selectedSharedId && (sharedLoading || sharedOverview) ? (
             <div className="space-y-5">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedSharedId(null);
-                  setSharedOverview(null);
-                }}
-                className="inline-flex items-center gap-1.5 text-sm font-semibold text-claro-blue hover:underline"
-              >
-                <ArrowLeft className="h-4 w-4" aria-hidden />
-                All loved ones
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedSharedId(null);
+                    setSharedOverview(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-sm font-semibold text-claro-blue hover:underline"
+                >
+                  <ArrowLeft className="h-4 w-4" aria-hidden />
+                  All loved ones
+                </button>
+                {sharedOverview ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void openSharedPerson(sharedOverview.membership_id)}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLeaveTarget(sharedOverview)}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                    >
+                      <LogOut className="h-3.5 w-3.5" aria-hidden />
+                      Leave Circle
+                    </button>
+                  </div>
+                ) : null}
+              </div>
 
               {sharedLoading ? (
                 <LoadingState title="Loading shared health status..." />
@@ -1477,6 +1830,115 @@ function FamilyCareContent() {
                       ))}
                     </div>
                   </div>
+
+                  {/* Care Brief Hero Strip */}
+                  {sharedOverview.care_brief ? (
+                    <section
+                      className={cn(
+                        "rounded-3xl border p-5 shadow-sm",
+                        sharedOverview.care_brief.status === "attention"
+                          ? "border-amber-200 bg-amber-50/70"
+                          : sharedOverview.care_brief.status === "limited"
+                            ? "border-blue-200 bg-blue-50/60"
+                            : "border-emerald-200 bg-emerald-50/60"
+                      )}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                            Care Status Snapshot
+                          </p>
+                          <h3 className="mt-1 text-base font-semibold text-slate-900">
+                            {sharedOverview.care_brief.headline}
+                          </h3>
+                          <p className="mt-0.5 text-sm text-slate-700">
+                            {sharedOverview.care_brief.summary}
+                          </p>
+                        </div>
+                        <ReadAloudButton text={sharedSpeakText} />
+                      </div>
+                      {sharedOverview.care_brief.highlights.length ? (
+                        <ul className="mt-3 flex flex-wrap gap-2">
+                          {sharedOverview.care_brief.highlights.map((item) => (
+                            <li
+                              key={item}
+                              className="rounded-full bg-white/90 px-3 py-1 text-xs font-medium text-slate-800 ring-1 ring-slate-200/80"
+                            >
+                              {item}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </section>
+                  ) : null}
+
+                  {/* Emergency Profile Card (rendered whenever emergency_profile permission is ON!) */}
+                  {sharedOverview.emergency_profile && !sharedOverview.profile ? (
+                    <section className="rounded-3xl border-2 border-rose-200 bg-white p-6 shadow-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 text-rose-700">
+                          <ShieldAlert className="h-5 w-5" aria-hidden />
+                          <h3 className="text-base font-bold uppercase tracking-wide">
+                            Emergency Information
+                          </h3>
+                        </div>
+                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-3 py-1 text-sm font-bold text-rose-800">
+                          <Droplets className="h-4 w-4" aria-hidden />
+                          Blood: {sharedOverview.emergency_profile.blood_group || "Not set"}
+                        </span>
+                      </div>
+
+                      {sharedOverview.emergency_profile.allergies?.length ? (
+                        <div className="mt-4 flex flex-wrap gap-2">
+                          {sharedOverview.emergency_profile.allergies.map((a, idx) => (
+                            <span
+                              key={`${a.name}-${idx}`}
+                              className="rounded-full bg-red-50 px-3 py-1 text-xs font-semibold text-red-800 ring-1 ring-red-200"
+                            >
+                              Allergy: {a.name}
+                              {a.severity ? ` (${a.severity})` : ""}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {sharedOverview.emergency_profile.current_medicines?.length ? (
+                        <p className="mt-3 text-xs text-slate-600">
+                          <strong>Active medicines:</strong>{" "}
+                          {sharedOverview.emergency_profile.current_medicines
+                            .map((m) => m.brand_name)
+                            .join(", ")}
+                        </p>
+                      ) : null}
+
+                      {sharedOverview.emergency_profile.emergency_contacts?.length ? (
+                        <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                          {sharedOverview.emergency_profile.emergency_contacts.map((c, idx) => (
+                            <div
+                              key={`${c.name}-${idx}`}
+                              className="flex items-center justify-between rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-2.5"
+                            >
+                              <div>
+                                <p className="text-xs font-semibold text-slate-900">{c.name}</p>
+                                <p className="text-[11px] text-slate-500">
+                                  {[c.relation, c.phone].filter(Boolean).join(" · ")}
+                                </p>
+                              </div>
+                              {c.phone ? (
+                                <a
+                                  href={`tel:${c.phone}`}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-600 text-white hover:bg-emerald-700"
+                                  aria-label={`Call ${c.name}`}
+                                >
+                                  <Phone className="h-3.5 w-3.5" aria-hidden />
+                                </a>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
 
                   {/* Profile & Allergies */}
                   {sharedOverview.profile ? (
@@ -1580,6 +2042,20 @@ function FamilyCareContent() {
                         <h3 className="text-base font-semibold">Medicines</h3>
                       </div>
 
+                      {sharedOverview.medications.mismatch_flags.length ? (
+                        <div className="mt-3 space-y-1.5">
+                          {sharedOverview.medications.mismatch_flags.map((flag) => (
+                            <div
+                              key={flag}
+                              className="flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-900"
+                            >
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden />
+                              {humanizeFlag(flag)}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+
                       {sharedOverview.medications.warnings.length ? (
                         <div className="mt-3 space-y-2">
                           {sharedOverview.medications.warnings.map((w, idx) => (
@@ -1653,7 +2129,7 @@ function FamilyCareContent() {
                     </section>
                   ) : null}
 
-                  {/* Lab Reports */}
+                  {/* Lab Reports (active + collapsible archived) */}
                   {sharedOverview.reports ? (
                     <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
                       <div className="flex items-center gap-2 text-slate-900">
@@ -1692,6 +2168,30 @@ function FamilyCareContent() {
                           <p className="text-sm text-slate-500">No current lab reports shared.</p>
                         )}
                       </div>
+
+                      {sharedOverview.reports.archived.length ? (
+                        <details className="mt-4 rounded-2xl border border-slate-100 bg-slate-50/50 px-4 py-3">
+                          <summary className="cursor-pointer text-xs font-semibold text-slate-500">
+                            Earlier / Archived Reports ({sharedOverview.reports.archived.length})
+                          </summary>
+                          <ul className="mt-2 divide-y divide-slate-100">
+                            {sharedOverview.reports.archived.map((r) => (
+                              <li
+                                key={r.id}
+                                className="flex items-center justify-between py-2 text-xs text-slate-600"
+                              >
+                                <span>
+                                  {r.document_title}
+                                  {r.source_date ? ` · ${formatLocalDate(r.source_date)}` : ""}
+                                </span>
+                                <span>
+                                  {r.health_score !== null ? `${r.health_score}/100` : r.health_status}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      ) : null}
                     </section>
                   ) : null}
 
@@ -1727,13 +2227,26 @@ function FamilyCareContent() {
                     </section>
                   ) : null}
 
-                  {/* Weekly Daily Progress & Symptoms */}
+                  {/* Daily Progress & Symptoms */}
                   {(sharedOverview.weekly_progress || sharedOverview.symptoms) ? (
                     <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
                       <div className="flex items-center gap-2 text-slate-900">
                         <Activity className="h-5 w-5 text-emerald-600" aria-hidden />
                         <h3 className="text-base font-semibold">Daily Progress & Symptoms</h3>
                       </div>
+
+                      {sharedOverview.weekly_progress?.mismatch_messages?.length ? (
+                        <div className="mt-3 space-y-1.5">
+                          {sharedOverview.weekly_progress.mismatch_messages.map((msg) => (
+                            <div
+                              key={msg}
+                              className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900"
+                            >
+                              {msg}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
 
                       {sharedOverview.weekly_progress ? (
                         <div className="mt-3 flex flex-wrap gap-2">
@@ -1760,7 +2273,7 @@ function FamilyCareContent() {
 
                       {sharedOverview.symptoms && sharedOverview.symptoms.length ? (
                         <div className="mt-4 space-y-2">
-                          {sharedOverview.symptoms.slice(0, 5).map((s) => (
+                          {sharedOverview.symptoms.slice(0, 6).map((s) => (
                             <div
                               key={s.id}
                               className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-2.5 text-sm"
@@ -1789,6 +2302,57 @@ function FamilyCareContent() {
                           ))}
                         </div>
                       ) : null}
+                    </section>
+                  ) : null}
+
+                  {/* Daily Journal (previously returned by backend but never rendered!) */}
+                  {sharedOverview.journal && sharedOverview.journal.length ? (
+                    <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                      <div className="flex items-center gap-2 text-slate-900">
+                        <BookOpen className="h-5 w-5 text-claro-blue" aria-hidden />
+                        <h3 className="text-base font-semibold">Recent Daily Journal</h3>
+                      </div>
+                      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                        {sharedOverview.journal.slice(0, 6).map((entry, idx) => (
+                          <div
+                            key={`${entry.entry_date}-${idx}`}
+                            className="rounded-2xl border border-slate-100 bg-slate-50 p-4"
+                          >
+                            <p className="text-xs font-semibold text-slate-900">
+                              {entry.title || formatLocalDate(entry.entry_date)}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-slate-500">
+                              {[
+                                formatLocalDate(entry.entry_date),
+                                entry.mood !== null ? `Mood ${entry.mood}/10` : null,
+                                entry.sleep_hours ? `${entry.sleep_hours}h sleep` : null,
+                                entry.water_ml ? `${entry.water_ml}ml` : null
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </p>
+                            {(entry.systolic_bp || entry.blood_sugar_mg_dl) ? (
+                              <p className="mt-1 text-[11px] font-semibold text-slate-700">
+                                {[
+                                  entry.systolic_bp && entry.diastolic_bp
+                                    ? `BP ${entry.systolic_bp}/${entry.diastolic_bp}`
+                                    : null,
+                                  entry.blood_sugar_mg_dl
+                                    ? `Sugar ${entry.blood_sugar_mg_dl} mg/dL`
+                                    : null
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                            ) : null}
+                            {entry.notes ? (
+                              <p className="mt-1.5 text-xs leading-5 text-slate-600">
+                                {entry.notes}
+                              </p>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
                     </section>
                   ) : null}
 
@@ -1823,7 +2387,6 @@ function FamilyCareContent() {
                     </section>
                   ) : null}
 
-                  {/* Transparency note on hidden sections */}
                   {PERMISSION_META.some(
                     (p) => !sharedOverview.allowed_permissions.includes(p.key)
                   ) ? (
@@ -1910,7 +2473,7 @@ function FamilyCareContent() {
       {/* TAB 3: DOCTOR SUMMARY */}
       {tab === "summary" ? (
         <div className="space-y-5">
-          <div className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between print:hidden">
             <div>
               <h2 className="text-lg font-semibold text-slate-900">AI Pre-Visit Doctor Summary</h2>
               <p className="mt-0.5 text-sm text-slate-500">
@@ -1952,7 +2515,7 @@ function FamilyCareContent() {
           </div>
 
           {summaries.length > 1 ? (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2 print:hidden">
               {summaries.slice(0, 6).map((s) => (
                 <button
                   key={s.id}
@@ -1972,7 +2535,7 @@ function FamilyCareContent() {
           ) : null}
 
           {activeSummary ? (
-            <article className="space-y-5 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8">
+            <article className="space-y-5 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8 print:rounded-none print:border-0 print:shadow-none">
               <div className="flex flex-col gap-2 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h3 className="text-xl font-semibold text-slate-900">{activeSummary.title}</h3>
@@ -1988,7 +2551,6 @@ function FamilyCareContent() {
                 ) : null}
               </div>
 
-              {/* Executive Brief */}
               {activeSummary.summary_payload.narrative?.executive_brief ? (
                 <div className="rounded-2xl bg-blue-50/60 p-4">
                   <p className="text-xs font-semibold uppercase tracking-wide text-claro-blue">
@@ -2000,7 +2562,6 @@ function FamilyCareContent() {
                 </div>
               ) : null}
 
-              {/* Mismatch & Allergy Banners */}
               {(activeSummary.summary_payload.allergies?.length ||
                 activeSummary.summary_payload.mismatch_flags?.length) ? (
                 <div className="space-y-2">
@@ -2030,7 +2591,6 @@ function FamilyCareContent() {
                 </div>
               ) : null}
 
-              {/* Priority Findings */}
               {activeSummary.summary_payload.narrative?.priority_findings?.length ? (
                 <div>
                   <h4 className="text-sm font-semibold text-slate-900">Priority Findings</h4>
@@ -2045,7 +2605,6 @@ function FamilyCareContent() {
                 </div>
               ) : null}
 
-              {/* Active vs Past Medicines */}
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
                   <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
@@ -2093,7 +2652,6 @@ function FamilyCareContent() {
                 </div>
               </div>
 
-              {/* Questions for Doctor */}
               <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-5">
                 <h4 className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
                   <Stethoscope className="h-4 w-4 text-emerald-700" aria-hidden />
@@ -2137,9 +2695,8 @@ function FamilyCareContent() {
       {/* TAB 4: EMERGENCY CARD */}
       {tab === "emergency" ? (
         <div className="space-y-6">
-          {/* Live Preview BEFORE generating */}
           {emergencyPreview ? (
-            <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+            <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm print:hidden">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-wide text-rose-600">
@@ -2194,7 +2751,6 @@ function FamilyCareContent() {
                 </div>
               </div>
 
-              {/* Generator bar */}
               <div className="mt-5 flex flex-col gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:items-end">
                 <div className="flex-1">
                   <label className="block text-xs font-semibold text-slate-600">Card Label</label>
@@ -2242,19 +2798,24 @@ function FamilyCareContent() {
             </section>
           ) : null}
 
-          {/* Active Scannable QR Cards */}
           {activeShares.length ? (
             <div className="space-y-4">
               {activeShares.map((share) => {
                 const publicPath = share.qr_payload?.public_path || `/emergency/${share.token}`;
                 const fullPublicUrl = `${origin}${publicPath}`;
+                const safeFile = share.label.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "emergency-qr";
                 return (
                   <article
                     key={share.token}
-                    className="flex flex-col gap-5 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:flex-row sm:items-center"
+                    className="flex flex-col gap-5 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:flex-row sm:items-center print:border-2 print:border-slate-300 print:shadow-none"
                   >
                     <div className="mx-auto shrink-0 sm:mx-0">
-                      <EmergencyQrCode url={fullPublicUrl} size={160} />
+                      <EmergencyQrCode
+                        url={fullPublicUrl}
+                        size={164}
+                        showDownload
+                        downloadFilename={`medclaro-${safeFile}.png`}
+                      />
                     </div>
                     <div className="flex-1 space-y-3">
                       <div className="flex flex-wrap items-center gap-2">
@@ -2277,7 +2838,7 @@ function FamilyCareContent() {
                       <p className="break-all rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-600">
                         {fullPublicUrl}
                       </p>
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap gap-2 print:hidden">
                         <button
                           type="button"
                           onClick={() =>
@@ -2324,19 +2885,19 @@ function FamilyCareContent() {
               })}
             </div>
           ) : (
-            <div className="rounded-3xl border border-dashed border-slate-300 bg-white/70 p-8 text-center">
+            <div className="rounded-3xl border border-dashed border-slate-300 bg-white/70 p-8 text-center print:hidden">
               <QrCode className="mx-auto h-8 w-8 text-slate-400" aria-hidden />
               <p className="mt-2 text-sm font-semibold text-slate-800">
                 No active emergency QR cards yet
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                Generate one above to get a real scannable QR code that works on any phone without signing in.
+                Generate one above to get a real scannable QR code you can download, print, or scan without signing in.
               </p>
             </div>
           )}
 
           {pastShares.length ? (
-            <details className="rounded-3xl border border-slate-200/80 bg-white px-5 py-4 shadow-sm">
+            <details className="rounded-3xl border border-slate-200/80 bg-white px-5 py-4 shadow-sm print:hidden">
               <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-slate-500">
                 Past / Revoked Emergency Cards ({pastShares.length})
               </summary>
@@ -2360,11 +2921,11 @@ function FamilyCareContent() {
 
       {/* MODALS */}
       <Modal
-        title="Create a Care Circle"
+        title={editingCircle ? "Edit Care Circle" : "Create a Care Circle"}
         open={circleModalOpen}
         onClose={() => setCircleModalOpen(false)}
       >
-        <form className="space-y-4" onSubmit={(e) => void handleCreateCircle(e)}>
+        <form className="space-y-4" onSubmit={(e) => void handleSaveCircle(e)}>
           <FormField label="Circle Name">
             <input
               className="min-h-11 w-full rounded-xl border border-slate-200 px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
@@ -2396,7 +2957,7 @@ function FamilyCareContent() {
               className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
             >
               {savingCircle ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
-              Create Circle
+              {editingCircle ? "Save Changes" : "Create Circle"}
             </button>
           </div>
         </form>
@@ -2433,7 +2994,7 @@ function FamilyCareContent() {
             <select
               className="min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
               value={inviteRole}
-              onChange={(e) => setInviteRole(e.target.value as Exclude<RoleKey, "owner">)}
+              onChange={(e) => handleRoleChange(e.target.value as Exclude<RoleKey, "owner">)}
             >
               <option value="parent">Parent</option>
               <option value="child">Child</option>
@@ -2442,17 +3003,30 @@ function FamilyCareContent() {
               <option value="emergency_contact">Emergency Contact</option>
             </select>
           </FormField>
-          <div className="rounded-2xl bg-slate-50 p-3 text-xs text-slate-600">
-            <p className="font-semibold text-slate-700">Default access (toggleable anytime):</p>
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {ROLE_DEFAULT_PREVIEW[inviteRole].map((perm) => (
-                <span
-                  key={perm}
-                  className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-medium capitalize text-slate-700 ring-1 ring-slate-200"
-                >
-                  {perm.replaceAll("_", " ")}
-                </span>
-              ))}
+          <div className="rounded-2xl bg-slate-50 p-3.5 text-xs text-slate-600">
+            <p className="font-semibold text-slate-700">
+              Choose what they can see (editable anytime):
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {PERMISSION_META.map((perm) => {
+                const active = invitePerms.includes(perm.key);
+                return (
+                  <button
+                    key={perm.key}
+                    type="button"
+                    onClick={() => toggleInvitePerm(perm.key)}
+                    className={cn(
+                      "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition",
+                      active
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                        : "border-slate-200 bg-white text-slate-500 hover:bg-slate-100"
+                    )}
+                  >
+                    {active ? "✓ " : ""}
+                    {perm.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
           <div className="flex justify-end gap-2 pt-2">
@@ -2482,6 +3056,24 @@ function FamilyCareContent() {
         confirmLabel="Remove Access"
         onCancel={() => setRevokeMemberTarget(null)}
         onConfirm={() => void handleRevokeMember()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(archiveCircleTarget)}
+        title="Archive this Care Circle?"
+        message={`Archive "${archiveCircleTarget?.name ?? "this circle"}"? It will be hidden from your active list while preserving its audit history.`}
+        confirmLabel="Archive Circle"
+        onCancel={() => setArchiveCircleTarget(null)}
+        onConfirm={() => void handleArchiveCircle()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(leaveTarget)}
+        title="Leave Care Circle?"
+        message={`Leave ${leaveTarget?.owner_name ?? "this"}'s Care Circle? You will no longer see their shared health data until re-invited.`}
+        confirmLabel="Leave Circle"
+        onCancel={() => setLeaveTarget(null)}
+        onConfirm={() => void handleLeaveCircle()}
       />
 
       <ConfirmDialog

@@ -2,14 +2,18 @@
 
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
-import { Loader2, QrCode } from "lucide-react";
+import { Download, Loader2, QrCode } from "lucide-react";
 
 export function EmergencyQrCode({
   url,
-  size = 176
+  size = 176,
+  showDownload = false,
+  downloadFilename = "medclaro-emergency-qr.png"
 }: {
   url: string;
   size?: number;
+  showDownload?: boolean;
+  downloadFilename?: string;
 }) {
   const [dataUrl, setDataUrl] = useState<string>("");
   const [error, setError] = useState(false);
@@ -23,7 +27,7 @@ export function EmergencyQrCode({
     }
 
     QRCode.toDataURL(url, {
-      width: size * 2,
+      width: Math.max(size * 3, 512),
       margin: 2,
       color: {
         dark: "#0f172a",
@@ -67,12 +71,24 @@ export function EmergencyQrCode({
   }
 
   return (
-    <img
-      src={dataUrl}
-      alt="Scannable QR code for emergency medical card"
-      width={size}
-      height={size}
-      className="rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm"
-    />
+    <div className="flex flex-col items-center gap-2">
+      <img
+        src={dataUrl}
+        alt="Scannable QR code for emergency medical card"
+        width={size}
+        height={size}
+        className="rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm"
+      />
+      {showDownload ? (
+        <a
+          href={dataUrl}
+          download={downloadFilename}
+          className="inline-flex min-h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 print:hidden"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden />
+          Download PNG
+        </a>
+      ) : null}
+    </div>
   );
 }

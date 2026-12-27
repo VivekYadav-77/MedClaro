@@ -80,12 +80,59 @@ def build_dashboard(owner) -> dict:
         "alerts": alerts,
         "suggestions": suggestions,
         "timeline": timeline,
-        "family_updates": [],
+        "family_updates": _family_updates(owner),
         "empty_states": {
             "family_updates": "Share access with family members in Family Care to see updates here.",
             "symptoms": "Log daily symptoms or journal notes in Daily Health to include them here.",
         },
     }
+
+
+def _family_updates(owner) -> list[dict]:
+    try:
+        from family_care.services import get_pending_invitations_for_user, list_shared_with_me
+        from family_care.models import FamilyAccessAudit
+
+        updates: list[dict] = []
+        for inv in get_pending_invitations_for_user(owner)[:2]:
+            updates.append(
+                {
+                    "kind": "pending_invite",
+                    "title": f"Invite from {inv.circle.name}",
+                    "summary": f"Role: {inv.membership.role.replace('_', ' ')}. Open Family Care to accept or decline.",
+                    "created_at": inv.created_at.isoformat(),
+                }
+            )
+        for person in list_shared_with_me(owner)[:3]:
+            if person.get("urgent_alert_count", 0) > 0:
+                updates.append(
+                    {
+                        "kind": "loved_one_alert",
+                        "title": f"{person['owner_name']} has {person['urgent_alert_count']} active alert(s)",
+                        "summary": f"Check {person['owner_name']}'s shared health overview in Family Care.",
+                        "created_at": person["last_updated"].isoformat()
+                        if hasattr(person["last_updated"], "isoformat")
+                        else str(person["last_updated"]),
+                    }
+                )
+        for event in (
+            FamilyAccessAudit.objects.filter(
+                circle__owner=owner,
+                action__in=["invitation_accepted", "viewed_shared_profile", "member_left"],
+            )
+            .order_by("-created_at")[:2]
+        ):
+            updates.append(
+                {
+                    "kind": event.action,
+                    "title": event.action.replace("_", " ").capitalize(),
+                    "summary": event.summary,
+                    "created_at": event.created_at.isoformat(),
+                }
+            )
+        return updates[:5]
+    except Exception:
+        return []
 
 
 def build_assistant_context(owner) -> dict:

@@ -92,6 +92,12 @@ type Dashboard = {
   upcoming_reminders: Reminder[];
   alerts: HubAlert[];
   timeline: TimelineItem[];
+  family_updates?: Array<{
+    kind: string;
+    title: string;
+    summary: string;
+    created_at: string;
+  }>;
 };
 
 type AssistantMessage = {
@@ -614,6 +620,34 @@ export default function HubPage() {
               </div>
             </section>
           </div>
+
+          {dashboard?.family_updates && dashboard.family_updates.length > 0 ? (
+            <section className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-4 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-semibold text-emerald-950">Family & Care Updates</p>
+                <button
+                  type="button"
+                  onClick={() => router.push("/family")}
+                  className="text-xs font-semibold text-emerald-800 hover:underline"
+                >
+                  Open Family Care →
+                </button>
+              </div>
+              <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                {dashboard.family_updates.slice(0, 4).map((item, idx) => (
+                  <button
+                    key={`${item.kind}-${idx}`}
+                    type="button"
+                    onClick={() => router.push("/family")}
+                    className="rounded-xl border border-emerald-100 bg-white px-3 py-2.5 text-left transition hover:border-emerald-300"
+                  >
+                    <p className="truncate text-xs font-semibold text-slate-900">{item.title}</p>
+                    <p className="mt-0.5 line-clamp-1 text-[11px] text-slate-600">{item.summary}</p>
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : null}
         </div>
       ) : (
         /* ---------- TAB 2: VIEWPORT-LOCKED CLEAN ASSISTANT ---------- */

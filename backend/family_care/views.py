@@ -23,21 +23,27 @@ from .serializers import (
     FamilyInvitationSerializer,
     InviteMemberSerializer,
     PermissionGrantSerializer,
+    PermissionPresetSerializer,
     PermissionToggleSerializer,
 )
 from .services import (
     accept_invitation,
     access_emergency_share,
+    apply_permission_preset,
+    archive_circle,
     build_emergency_preview,
     build_family_dashboard,
     build_shared_overview,
     create_emergency_share,
     decline_invitation,
     generate_doctor_summary,
+    get_circle_audit_events,
     get_pending_invitations_for_user,
     invite_member,
+    leave_shared_circle,
     list_shared_with_me,
     preview_invitation,
+    resend_invitation,
     revoke_membership,
     set_member_permission,
 )
@@ -133,25 +139,61 @@ class SharedWithMeOverviewView(APIView):
         return Response(data)
 
 
+class SharedWithMeLeaveView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, membership_id: int):
+        membership = get_object_or_404(
+            FamilyMembership.objects.select_related("circle"),
+            id=membership_id,
+        )
+        try:
+            leave_shared_circle(membership, request.user)
+        except PermissionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"detail": "You have left this care circle."}, status=status.HTTP_200_OK)
+
+
 class FamilyCircleViewSet(ModelViewSet):
     serializer_class = FamilyCircleSerializer
     permission_classes = [IsAuthenticated]
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_queryset(self):
-        return FamilyCircle.objects.filter(owner=self.request.user).prefetch_related(
+        return FamilyCircle.objects.filter(owner=self.request.user, is_active=True).prefetch_related(
             "memberships",
             "memberships__permission_grants",
             "memberships__invitation",
         )
 
     @action(detail=True, methods=["post"])
+    def archive(self, request, pk=None):
+        circle = self.get_object()
+        archive_circle(circle, request.user)
+        return Response({"detail": "Care circle archived."}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"])
     def invite(self, request, pk=None):
         circle = self.get_object()
         serializer = InviteMemberSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        invitation = invite_member(circle, request.user, serializer.validated_data)
+        try:
+            invitation = invite_member(circle, request.user, serializer.validated_data)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(FamilyInvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="members/(?P<membership_id>[^/.]+)/resend")
+    def resend_member_invite(self, request, pk=None, membership_id=None):
+        circle = self.get_object()
+        membership = get_object_or_404(FamilyMembership, circle=circle, id=membership_id)
+        try:
+            invitation = resend_invitation(membership, request.user)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(FamilyInvitationSerializer(invitation).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="members/(?P<membership_id>[^/.]+)/permissions")
     def update_permission(self, request, pk=None, membership_id=None):
@@ -171,6 +213,23 @@ class FamilyCircleViewSet(ModelViewSet):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(PermissionGrantSerializer(grant).data, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=["post"], url_path="members/(?P<membership_id>[^/.]+)/apply-preset")
+    def apply_preset(self, request, pk=None, membership_id=None):
+        circle = self.get_object()
+        membership = get_object_or_404(FamilyMembership, circle=circle, id=membership_id)
+        serializer = PermissionPresetSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            grants = apply_permission_preset(
+                membership=membership,
+                actor=request.user,
+                preset=serializer.validated_data["preset"],
+                expires_in_days=serializer.validated_data.get("expires_in_days"),
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(PermissionGrantSerializer(grants, many=True).data, status=status.HTTP_200_OK)
+
     @action(detail=True, methods=["post"], url_path="members/(?P<membership_id>[^/.]+)/revoke")
     def revoke_member(self, request, pk=None, membership_id=None):
         circle = self.get_object()
@@ -181,7 +240,9 @@ class FamilyCircleViewSet(ModelViewSet):
     @action(detail=True, methods=["get"])
     def audit(self, request, pk=None):
         circle = self.get_object()
-        return Response(FamilyAccessAuditSerializer(circle.audit_events.all(), many=True).data)
+        category = request.query_params.get("category", "all")
+        events = get_circle_audit_events(circle, category)
+        return Response(FamilyAccessAuditSerializer(events, many=True).data)
 
 
 class DoctorSummaryViewSet(ModelViewSet):

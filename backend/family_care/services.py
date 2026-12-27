@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import logging
+import secrets
 
 from django.db import transaction
 from django.db.models import Q
@@ -126,17 +127,41 @@ def create_family_circle(owner, name: str, description: str = "") -> FamilyCircl
     return circle
 
 
+PERMISSION_PRESETS = {
+    "emergency_only": [PermissionGrant.Permission.EMERGENCY_PROFILE],
+    "caregiver": ROLE_DEFAULT_PERMISSIONS[FamilyMembership.Role.CAREGIVER],
+    "doctor_visit": ROLE_DEFAULT_PERMISSIONS[FamilyMembership.Role.DOCTOR],
+    "full_family": list(ALL_PERMISSIONS),
+    "pause_all": [],
+}
+
+
 @transaction.atomic
 def invite_member(circle: FamilyCircle, actor, data: dict) -> FamilyInvitation:
+    normalized_email = data.get("email", "").strip().lower()
+    if normalized_email:
+        duplicate = circle.memberships.filter(
+            email__iexact=normalized_email,
+            status__in=[FamilyMembership.Status.INVITED, FamilyMembership.Status.ACTIVE],
+        ).exists()
+        if duplicate:
+            raise ValueError(
+                f"{normalized_email} is already invited or active in this care circle."
+            )
+
     membership = FamilyMembership.objects.create(
         circle=circle,
         display_name=data["display_name"],
-        email=data.get("email", "").strip().lower(),
+        email=normalized_email,
         role=data["role"],
         status=FamilyMembership.Status.INVITED,
         invited_by=actor,
     )
-    _grant_defaults(membership, actor)
+    custom_permissions = data.get("permissions")
+    if custom_permissions is not None:
+        _grant_permissions(membership, actor, custom_permissions)
+    else:
+        _grant_defaults(membership, actor)
     invitation = FamilyInvitation.objects.create(
         circle=circle,
         membership=membership,
@@ -202,6 +227,12 @@ def accept_invitation(invitation: FamilyInvitation, user) -> FamilyMembership:
         raise ValueError("This invitation is no longer pending.")
     if invitation.circle.owner_id == user.id:
         raise ValueError("You cannot accept an invitation to your own care circle.")
+    invited_email = (invitation.membership.email or "").strip().lower()
+    user_email = (getattr(user, "email", "") or "").strip().lower()
+    if invited_email and user_email and invited_email != user_email:
+        raise ValueError(
+            f"This invitation was sent to {invited_email}. Please sign in with that email to accept."
+        )
 
     invitation.status = FamilyInvitation.Status.ACCEPTED
     invitation.accepted_at = timezone.now()
@@ -225,6 +256,12 @@ def accept_invitation(invitation: FamilyInvitation, user) -> FamilyMembership:
 def decline_invitation(invitation: FamilyInvitation, user) -> FamilyInvitation:
     if invitation.status != FamilyInvitation.Status.PENDING:
         raise ValueError("This invitation is no longer pending.")
+    invited_email = (invitation.membership.email or "").strip().lower()
+    user_email = (getattr(user, "email", "") or "").strip().lower()
+    if invited_email and user_email and invited_email != user_email:
+        raise ValueError(
+            f"This invitation was sent to {invited_email}. Only that recipient can decline it."
+        )
     invitation.status = FamilyInvitation.Status.REVOKED
     invitation.revoked_at = timezone.now()
     invitation.save(update_fields=["status", "revoked_at"])
@@ -280,6 +317,135 @@ def set_member_permission(
         metadata={"permission": permission, "is_allowed": is_allowed},
     )
     return grant
+
+
+@transaction.atomic
+def resend_invitation(
+    membership: FamilyMembership,
+    actor,
+    expires_in_days: int = 14,
+) -> FamilyInvitation:
+    if membership.role == FamilyMembership.Role.OWNER:
+        raise ValueError("Cannot resend an invitation for the circle owner.")
+    if membership.status == FamilyMembership.Status.ACTIVE:
+        raise ValueError("This member has already accepted and is active.")
+
+    new_token = secrets.token_urlsafe(32)
+    new_expiry = timezone.now() + timedelta(days=expires_in_days)
+    membership.status = FamilyMembership.Status.INVITED
+    membership.revoked_at = None
+    membership.save(update_fields=["status", "revoked_at", "updated_at"])
+
+    invitation, _ = FamilyInvitation.objects.update_or_create(
+        membership=membership,
+        defaults={
+            "circle": membership.circle,
+            "token": new_token,
+            "status": FamilyInvitation.Status.PENDING,
+            "expires_at": new_expiry,
+            "accepted_at": None,
+            "revoked_at": None,
+        },
+    )
+    _audit(
+        actor,
+        membership.circle,
+        membership,
+        "invitation_resent",
+        f"Refreshed invitation link for {membership.display_name}.",
+    )
+    return invitation
+
+
+@transaction.atomic
+def apply_permission_preset(
+    membership: FamilyMembership,
+    actor,
+    preset: str,
+    expires_in_days: int | None = None,
+) -> list[PermissionGrant]:
+    if membership.role == FamilyMembership.Role.OWNER:
+        raise ValueError("Owner permissions cannot be modified.")
+    if preset not in PERMISSION_PRESETS:
+        raise ValueError("Unknown permission preset.")
+
+    target_allowed = set(PERMISSION_PRESETS[preset])
+    expires_at = None
+    if expires_in_days is not None:
+        expires_at = timezone.now() + timedelta(days=expires_in_days)
+
+    updated: list[PermissionGrant] = []
+    for perm in ALL_PERMISSIONS:
+        allowed = perm in target_allowed
+        grant, _ = PermissionGrant.objects.update_or_create(
+            membership=membership,
+            permission=perm,
+            defaults={
+                "is_allowed": allowed,
+                "granted_by": actor,
+                "expires_at": expires_at if allowed else None,
+            },
+        )
+        updated.append(grant)
+
+    expiry_note = f" (for {expires_in_days}d)" if expires_in_days and target_allowed else ""
+    _audit(
+        actor,
+        membership.circle,
+        membership,
+        "permission_preset_applied",
+        f"Applied '{preset.replace('_', ' ')}' preset{expiry_note} to {membership.display_name}.",
+        metadata={"preset": preset, "expires_in_days": expires_in_days},
+    )
+    return updated
+
+
+@transaction.atomic
+def leave_shared_circle(membership: FamilyMembership, user) -> FamilyMembership:
+    if membership.user_id != user.id or membership.status != FamilyMembership.Status.ACTIVE:
+        raise PermissionError("You are not an active member of this care circle.")
+    if membership.role == FamilyMembership.Role.OWNER:
+        raise ValueError("Circle owners cannot leave their own circle. Archive it instead.")
+    membership.status = FamilyMembership.Status.REVOKED
+    membership.revoked_at = timezone.now()
+    membership.save(update_fields=["status", "revoked_at", "updated_at"])
+    membership.permission_grants.update(is_allowed=False)
+    _audit(
+        user,
+        membership.circle,
+        membership,
+        "member_left",
+        f"{_display_name_for_user(user)} left {membership.circle.name}.",
+    )
+    return membership
+
+
+@transaction.atomic
+def archive_circle(circle: FamilyCircle, actor) -> FamilyCircle:
+    circle.is_active = False
+    circle.save(update_fields=["is_active", "updated_at"])
+    _audit(actor, circle, None, "circle_archived", f"Archived care circle '{circle.name}'.")
+    return circle
+
+
+def get_circle_audit_events(circle: FamilyCircle, category: str = "all"):
+    qs = circle.audit_events.all().order_by("-created_at")
+    if category == "views":
+        return qs.filter(action="viewed_shared_profile")
+    if category == "permissions":
+        return qs.filter(action__in=["permission_updated", "permission_preset_applied"])
+    if category == "invites":
+        return qs.filter(
+            action__in=[
+                "member_invited",
+                "invitation_accepted",
+                "invitation_declined",
+                "invitation_resent",
+                "membership_revoked",
+                "member_left",
+            ]
+        )
+    return qs
 
 
 @transaction.atomic
@@ -537,6 +703,7 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
     if PermissionGrant.Permission.EMERGENCY_PROFILE in allowed:
         data["emergency_profile"] = build_emergency_profile(owner)
 
+    data["care_brief"] = _build_shared_care_brief(data, allowed)
     return data
 
 
@@ -997,12 +1164,100 @@ def _display_name_for_user(user) -> str:
 
 
 def _grant_defaults(membership: FamilyMembership, actor) -> None:
-    for permission in ROLE_DEFAULT_PERMISSIONS.get(membership.role, []):
-        PermissionGrant.objects.create(
-            membership=membership,
-            permission=permission,
-            granted_by=actor,
-        )
+    _grant_permissions(membership, actor, ROLE_DEFAULT_PERMISSIONS.get(membership.role, []))
+
+
+def _grant_permissions(membership: FamilyMembership, actor, permissions: list[str]) -> None:
+    seen: set[str] = set()
+    for permission in permissions:
+        if permission in ALL_PERMISSIONS and permission not in seen:
+            seen.add(permission)
+            PermissionGrant.objects.create(
+                membership=membership,
+                permission=permission,
+                granted_by=actor,
+            )
+
+
+def _build_shared_care_brief(data: dict, allowed: set[str]) -> dict:
+    """Build a concise, strictly permission-scoped 'How are they doing?' summary."""
+    highlights: list[str] = []
+    needs_attention = False
+
+    if data.get("medications"):
+        warnings = data["medications"].get("warnings") or []
+        crit_warnings = [w for w in warnings if w.get("severity") in {"high", "critical"}]
+        if crit_warnings:
+            needs_attention = True
+            highlights.append(f"{len(crit_warnings)} important medication alert(s) to check.")
+        flags = data["medications"].get("mismatch_flags") or []
+        if flags:
+            needs_attention = True
+            highlights.append(f"{len(flags)} prescription status mismatch note(s).")
+        active_count = len(data["medications"].get("active") or [])
+        if active_count:
+            highlights.append(f"{active_count} active medicine(s) on record.")
+
+    if data.get("symptoms"):
+        ongoing = [s for s in data["symptoms"] if not s.get("ended_at")]
+        flagged = [s for s in ongoing if s.get("doctor_consultation_recommended")]
+        if flagged:
+            needs_attention = True
+            highlights.append(
+                f"{len(flagged)} ongoing symptom(s) marked for doctor review ({flagged[0]['symptom']})."
+            )
+        elif ongoing:
+            highlights.append(f"{len(ongoing)} ongoing symptom(s) logged.")
+
+    if data.get("reports"):
+        active_reports = data["reports"].get("active") or []
+        if active_reports:
+            latest = active_reports[0]
+            score = latest.get("health_score")
+            status = latest.get("health_status") or ""
+            if status in {"needs_attention", "critical"}:
+                needs_attention = True
+            score_label = f"{score}/100" if score is not None else status.replace("_", " ")
+            highlights.append(f"Latest report '{latest['document_title']}': {score_label}.")
+
+    if data.get("weekly_progress"):
+        wp = data["weekly_progress"]
+        if wp.get("mismatch_messages"):
+            needs_attention = True
+            highlights.append(wp["mismatch_messages"][0])
+        elif wp.get("improved"):
+            names = ", ".join(i["metric"] for i in wp["improved"][:2])
+            highlights.append(f"Improved this week: {names}.")
+
+    if not highlights:
+        if PermissionGrant.Permission.EMERGENCY_PROFILE in allowed and len(allowed) == 1:
+            return {
+                "status": "limited",
+                "headline": "Emergency-only access active",
+                "summary": "You can view critical allergies, blood group, active medicines, and emergency contacts.",
+                "highlights": [],
+            }
+        return {
+            "status": "steady",
+            "headline": "No urgent alerts right now",
+            "summary": "Everything currently visible to you looks steady with no urgent flags.",
+            "highlights": [],
+        }
+
+    owner_name = data.get("owner_name", "Your loved one")
+    if needs_attention:
+        return {
+            "status": "attention",
+            "headline": f"{owner_name} has item(s) worth checking in on",
+            "summary": "A few active signals are flagged for follow-up. Review the highlights below.",
+            "highlights": highlights[:4],
+        }
+    return {
+        "status": "steady",
+        "headline": f"{owner_name} looks steady based on shared records",
+        "summary": "No urgent medication alerts or flagged symptoms are visible right now.",
+        "highlights": highlights[:4],
+    }
 
 
 def _audit(actor, circle, membership, action: str, summary: str, metadata: dict | None = None) -> None:

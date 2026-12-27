@@ -10,6 +10,7 @@ from .views import (
     InvitationDeclineView,
     InvitationPreviewView,
     PendingInvitationsView,
+    SharedWithMeLeaveView,
     SharedWithMeListView,
     SharedWithMeOverviewView,
 )
@@ -30,6 +31,11 @@ urlpatterns = [
         "shared-with-me/<int:membership_id>/overview/",
         SharedWithMeOverviewView.as_view(),
         name="family-shared-with-me-overview",
+    ),
+    path(
+        "shared-with-me/<int:membership_id>/leave/",
+        SharedWithMeLeaveView.as_view(),
+        name="family-shared-with-me-leave",
     ),
     path("", include(router.urls)),
 ]

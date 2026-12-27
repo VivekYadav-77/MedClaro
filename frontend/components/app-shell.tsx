@@ -23,11 +23,12 @@ import {
   X,
   type LucideIcon
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { StatusBadge, Tooltip } from "@/components/design-system";
 import { useAccessibilityPreferences } from "@/lib/accessibility";
+import { apiGet } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -86,19 +87,44 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 export function SideNav() {
   const pathname = usePathname();
   const { preference } = useAccessibilityPreferences();
+  const { token } = useSession();
+  const [inviteBadge, setInviteBadge] = useState(0);
   const navItems = preference.senior_mode
     ? primaryNavItems.filter((item) => seniorNavHrefs.has(item.href))
     : primaryNavItems;
 
+  useEffect(() => {
+    if (!token) {
+      setInviteBadge(0);
+      return;
+    }
+    let active = true;
+    apiGet<Array<{ token: string }>>("/family-care/invitations/pending/", token)
+      .then((list) => {
+        if (active) setInviteBadge(Array.isArray(list) ? list.length : 0);
+      })
+      .catch(() => {
+        // Silent — navigation badge is non-critical.
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, pathname]);
+
   return (
-    <aside className="hidden border-r border-claro-border bg-white shadow-shell xl:block">
+    <aside className="hidden border-r border-claro-border bg-white shadow-shell print:hidden xl:block">
       <div className="sticky top-0 flex h-screen flex-col">
         <BrandBlock />
 
         <nav className="flex-1 space-y-7 overflow-y-auto px-3 py-4" aria-label="Primary navigation">
           <NavSection title="Primary">
             {navItems.map((item) => (
-              <NavLink item={item} key={item.href} active={pathname === item.href} />
+              <NavLink
+                item={item}
+                key={item.href}
+                active={pathname === item.href}
+                badge={item.href === "/family" ? inviteBadge : 0}
+              />
             ))}
           </NavSection>
 
@@ -458,11 +484,13 @@ function NavSection({ title, children }: { title: string; children: React.ReactN
 function NavLink({
   item,
   active,
-  compact = false
+  compact = false,
+  badge = 0
 }: {
   item: NavItem;
   active: boolean;
   compact?: boolean;
+  badge?: number;
 }) {
   return (
     <Link
@@ -474,7 +502,12 @@ function NavLink({
       href={item.href}
     >
       <item.icon className="h-4 w-4" aria-hidden />
-      {item.label}
+      <span className="flex-1 truncate">{item.label}</span>
+      {badge > 0 ? (
+        <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+          {badge}
+        </span>
+      ) : null}
     </Link>
   );
 }
