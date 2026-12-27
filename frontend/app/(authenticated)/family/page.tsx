@@ -1,20 +1,36 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { FormEvent, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
+  Activity,
   AlertTriangle,
-  CalendarClock,
+  ArrowLeft,
   Check,
-  Clipboard,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Copy,
+  Droplets,
+  ExternalLink,
   FileHeart,
+  HeartPulse,
+  History,
   Loader2,
+  Lock,
+  Mail,
+  Phone,
+  Pill,
+  Plus,
   Printer,
   QrCode,
-  RefreshCw,
   ShieldCheck,
+  Sparkles,
   Stethoscope,
   Trash2,
+  TrendingUp,
+  UserCheck,
   UserPlus,
   Users,
   X
@@ -23,16 +39,17 @@ import {
   ConfirmDialog,
   FormField,
   InlineValidation,
-  PageHeader,
-  PermissionNotice,
-  SafetyNotice,
-  SectionHeader,
-  SegmentedControl,
-  StatusBadge,
+  Modal,
   SuccessLine
 } from "@/components/design-system";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
-import { API_URL, apiGet, apiJson } from "@/lib/api";
+import {
+  CopyQuestionsButton,
+  ReadAloudButton,
+  formatLocalDate
+} from "@/components/analysis-helpers";
+import { EmergencyQrCode } from "@/components/emergency-qr";
+import { apiGet, apiJson } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -46,6 +63,16 @@ type PermissionKey =
   | "doctor_summary"
   | "emergency_profile";
 
+type RoleKey =
+  | "owner"
+  | "parent"
+  | "child"
+  | "doctor"
+  | "caregiver"
+  | "emergency_contact";
+
+type TabKey = "circle" | "shared" | "summary" | "emergency";
+
 type PermissionGrant = {
   id: number;
   permission: PermissionKey;
@@ -56,23 +83,26 @@ type PermissionGrant = {
 
 type Membership = {
   id: number;
+  user: number | null;
   display_name: string;
   email: string;
-  role: string;
-  status: string;
+  role: RoleKey;
+  status: "invited" | "active" | "revoked";
   accepted_at: string | null;
   revoked_at: string | null;
   created_at: string;
   permission_grants: PermissionGrant[];
+  invitation_token?: string | null;
+  invitation_status?: string | null;
+  invite_path?: string | null;
 };
 
-type Circle = {
+type FamilyCircle = {
   id: number;
   name: string;
   description: string;
   is_active: boolean;
   created_at: string;
-  updated_at: string;
   memberships: Membership[];
 };
 
@@ -80,26 +110,265 @@ type AuditEvent = {
   id: number;
   action: string;
   summary: string;
-  metadata: Record<string, unknown>;
   created_at: string;
+};
+
+type PendingInvite = {
+  id: number;
+  circle_name: string;
+  invited_by_name: string;
+  token: string;
+  invite_path: string;
+  status: string;
+  is_expired: boolean;
+  expires_at: string;
+  membership: Membership;
+};
+
+type InvitePreview = {
+  token: string;
+  status: string;
+  is_expired: boolean;
+  expires_at: string;
+  circle_name: string;
+  circle_description: string;
+  invited_by_name: string;
+  member_display_name: string;
+  role: RoleKey;
+  email: string;
+  allowed_permissions: PermissionKey[];
+};
+
+type SharedPersonCard = {
+  membership_id: number;
+  circle_id: number;
+  circle_name: string;
+  owner_name: string;
+  owner_email: string;
+  blood_group: string;
+  role: RoleKey;
+  allowed_permissions: PermissionKey[];
+  latest_health_score: number | null;
+  health_status: string | null;
+  urgent_alert_count: number;
+  last_updated: string;
+};
+
+type SharedOverview = {
+  membership_id: number;
+  circle_name: string;
+  owner_name: string;
+  role: RoleKey;
+  allowed_permissions: PermissionKey[];
+  viewed_at: string;
+  profile: {
+    identity: {
+      username: string;
+      email: string;
+      age: number | null;
+      gender: string;
+      blood_group: string;
+      location: string;
+    };
+    known_conditions: Array<{ name: string; status?: string; diagnosed_year?: number | null }>;
+    allergies: Array<{ name: string; reaction?: string; severity?: string }>;
+    emergency_contacts: Array<{
+      name: string;
+      relation?: string;
+      phone?: string;
+      email?: string;
+      is_primary?: boolean;
+    }>;
+  } | null;
+  reports: {
+    active: Array<{
+      id: number;
+      document_title: string;
+      source_date: string | null;
+      health_score: number | null;
+      health_status: string;
+      overall_summary: string;
+      key_findings: string[];
+      user_status: string;
+    }>;
+    archived: Array<{
+      id: number;
+      document_title: string;
+      source_date: string | null;
+      health_score: number | null;
+      health_status: string;
+      user_status: string;
+    }>;
+  } | null;
+  trends: Array<{
+    biomarker: string;
+    label: string;
+    latest_value: string | number;
+    unit: string;
+    risk_awareness: string[];
+  }> | null;
+  medications: {
+    active: Array<{
+      id: number;
+      brand_name: string;
+      active_ingredient: string;
+      strength: string;
+      purpose: string;
+      dosage: string;
+      frequency: string;
+      timing: string;
+      is_expired: boolean;
+      user_status: string;
+    }>;
+    past: Array<{
+      id: number;
+      brand_name: string;
+      strength: string;
+      user_status: string;
+      user_reason: string;
+      is_expired: boolean;
+    }>;
+    mismatch_flags: string[];
+    warnings: Array<{
+      title: string;
+      severity: string;
+      medicine: string | null;
+      message: string;
+      is_expired_rx: boolean;
+    }>;
+  } | null;
+  symptoms: Array<{
+    id: number;
+    symptom: string;
+    severity: string;
+    pain_level: number | null;
+    started_at: string;
+    ended_at: string | null;
+    doctor_consultation_recommended: boolean;
+    notes: string;
+  }> | null;
+  journal: Array<{
+    entry_date: string;
+    title: string;
+    mood: number | null;
+    stress: number | null;
+    sleep_hours: string | null;
+    water_ml: number | null;
+    systolic_bp: number | null;
+    diastolic_bp: number | null;
+    blood_sugar_mg_dl: number | null;
+    notes: string;
+  }> | null;
+  weekly_progress: {
+    improved: Array<{ metric: string; previous: number | null; current: number; delta: number | null; unit: string }>;
+    needs_attention: Array<{ metric: string; previous: number | null; current: number; delta: number | null; unit: string }>;
+    mismatch_messages: string[];
+  } | null;
+  doctor_summary: {
+    id: number;
+    title: string;
+    generated_at: string;
+    narrative?: {
+      executive_brief: string;
+      priority_findings: string[];
+      active_medication_review: string;
+      daily_progress_note: string;
+    };
+    questions_for_doctor: string[];
+  } | null;
+  emergency_profile: EmergencyProfile | null;
 };
 
 type DoctorSummary = {
   id: number;
   title: string;
-  summary_payload: Record<string, unknown>;
-  questions_for_doctor: string[];
   model_name: string;
   prompt_version: string;
   generated_at: string;
+  questions_for_doctor: string[];
+  summary_payload: {
+    patient_identity?: {
+      username?: string;
+      age?: number | null;
+      gender?: string;
+      blood_group?: string;
+      location?: string;
+    };
+    known_conditions?: Array<{ name: string; status?: string }>;
+    allergies?: Array<{ name: string; reaction?: string; severity?: string }>;
+    active_medicines?: Array<{
+      brand_name: string;
+      active_ingredient?: string;
+      strength?: string;
+      purpose?: string;
+      dosage?: string;
+      frequency?: string;
+      is_expired?: boolean;
+      user_status?: string;
+    }>;
+    past_medicines?: Array<{
+      brand_name: string;
+      strength?: string;
+      user_status?: string;
+      user_reason?: string;
+      is_expired?: boolean;
+    }>;
+    active_reports?: Array<{
+      document_title: string;
+      source_date?: string | null;
+      health_score?: number | null;
+      health_status?: string;
+      key_findings?: string[];
+    }>;
+    medication_warnings?: Array<{
+      title: string;
+      severity: string;
+      medicine?: string | null;
+      message: string;
+      is_expired_rx?: boolean;
+    }>;
+    weekly_progress?: {
+      improved?: Array<{ metric: string; current: number; unit: string }>;
+      needs_attention?: Array<{ metric: string; current: number; unit: string }>;
+      mismatch_messages?: string[];
+    };
+    mismatch_flags?: string[];
+    narrative?: {
+      executive_brief: string;
+      priority_findings: string[];
+      active_medication_review: string;
+      daily_progress_note: string;
+    };
+  };
+};
+
+type EmergencyProfile = {
+  patient_name?: string;
+  age?: number | null;
+  gender?: string;
+  blood_group?: string;
+  allergies?: Array<{ name: string; reaction?: string; severity?: string }>;
+  current_medicines?: Array<{ brand_name: string; active_ingredient?: string; strength?: string }>;
+  known_diseases?: Array<{ name: string; status?: string }>;
+  emergency_contacts?: Array<{
+    name: string;
+    relation?: string;
+    phone?: string;
+    email?: string;
+    is_primary?: boolean;
+  }>;
 };
 
 type EmergencyShare = {
   id: number;
   label: string;
   token: string;
-  qr_payload: Record<string, unknown>;
-  profile_payload: Record<string, unknown>;
+  qr_payload: {
+    public_path?: string;
+    access_path?: string;
+    expires_at?: string;
+  };
+  profile_payload: EmergencyProfile;
   is_active: boolean;
   is_expired: boolean;
   expires_at: string;
@@ -107,1085 +376,2136 @@ type EmergencyShare = {
   created_at: string;
 };
 
-const inputClass =
-  "w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 outline-none transition focus:border-claro-blue focus:ring-2 focus:ring-blue-100";
-
-const permissionColumns: Array<{ key: PermissionKey; label: string }> = [
-  { key: "profile", label: "Profile" },
-  { key: "reports", label: "Reports" },
-  { key: "trends", label: "Trends" },
-  { key: "medications", label: "Medications" },
-  { key: "symptoms", label: "Symptoms" },
-  { key: "journal", label: "Journal" },
-  { key: "doctor_summary", label: "Doctor Summary" },
-  { key: "emergency_profile", label: "Emergency Profile" }
+const PERMISSION_META: Array<{ key: PermissionKey; label: string; description: string }> = [
+  { key: "profile", label: "Profile & allergies", description: "Blood group, conditions, allergies, contacts" },
+  { key: "reports", label: "Lab reports", description: "Scores, summaries, and report status" },
+  { key: "trends", label: "Health trends", description: "Long-term biomarker direction" },
+  { key: "medications", label: "Medicines", description: "Active vs past prescriptions & alerts" },
+  { key: "symptoms", label: "Symptoms", description: "Ongoing and past symptom logs" },
+  { key: "journal", label: "Daily journal", description: "Sleep, mood, BP, sugar, and notes" },
+  { key: "doctor_summary", label: "Doctor summary", description: "AI pre-visit health briefs" },
+  { key: "emergency_profile", label: "Emergency card", description: "Blood group, critical allergies & contacts" }
 ];
 
-const roleOptions = [
-  { value: "parent", label: "Parent" },
-  { value: "child", label: "Child" },
-  { value: "doctor", label: "Doctor" },
-  { value: "caregiver", label: "Caregiver" },
-  { value: "emergency_contact", label: "Emergency Contact" }
+const ROLE_LABELS: Record<RoleKey, string> = {
+  owner: "Owner",
+  parent: "Parent",
+  child: "Child",
+  doctor: "Doctor",
+  caregiver: "Caregiver",
+  emergency_contact: "Emergency Contact"
+};
+
+const ROLE_DEFAULT_PREVIEW: Record<Exclude<RoleKey, "owner">, PermissionKey[]> = {
+  parent: ["profile", "reports", "medications", "symptoms", "emergency_profile"],
+  child: ["profile", "emergency_profile"],
+  doctor: ["profile", "reports", "trends", "medications", "symptoms", "doctor_summary"],
+  caregiver: ["profile", "medications", "symptoms", "emergency_profile"],
+  emergency_contact: ["emergency_profile"]
+};
+
+const DURATION_OPTIONS = [
+  { hours: 6, label: "6 hours" },
+  { hours: 24, label: "24 hours" },
+  { hours: 72, label: "3 days" },
+  { hours: 168, label: "7 days" }
 ];
 
-export default function FamilyPage() {
-  const router = useRouter();
-  const { token, isReady, isSignedIn } = useSession();
-  const [circles, setCircles] = useState<Circle[]>([]);
-  const [selectedCircleId, setSelectedCircleId] = useState<number | null>(null);
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [summaries, setSummaries] = useState<DoctorSummary[]>([]);
-  const [shares, setShares] = useState<EmergencyShare[]>([]);
-  const [view, setView] = useState("family");
-  const [circleName, setCircleName] = useState("");
-  const [circleDescription, setCircleDescription] = useState("Trusted care circle");
-  const [inviteName, setInviteName] = useState("");
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState("caregiver");
-  const [inviteExpiry, setInviteExpiry] = useState(14);
-  const [shareHours, setShareHours] = useState(24);
-  const [selectedSummaryId, setSelectedSummaryId] = useState<number | null>(null);
-  const [memberToRevoke, setMemberToRevoke] = useState<Membership | null>(null);
-  const [shareToRevoke, setShareToRevoke] = useState<EmergencyShare | null>(null);
-  const [status, setStatus] = useState<"idle" | "loading" | "saving" | "loaded" | "error">("loading");
-  const [message, setMessage] = useState("");
-
-  const selectedCircle = useMemo(
-    () => circles.find((circle) => circle.id === selectedCircleId) ?? circles[0] ?? null,
-    [circles, selectedCircleId]
-  );
-  const selectedSummary = useMemo(
-    () => summaries.find((summary) => summary.id === selectedSummaryId) ?? summaries[0] ?? null,
-    [summaries, selectedSummaryId]
-  );
-  const activeShare = useMemo(
-    () => shares.find((share) => share.is_active && !share.is_expired) ?? shares[0] ?? null,
-    [shares]
-  );
-
-  useEffect(() => {
-    if (!isReady) return;
-    if (!isSignedIn) {
-      setStatus("idle");
-      return;
-    }
-    loadAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isReady, isSignedIn]);
-
-  useEffect(() => {
-    if (!selectedCircle || !token) return;
-    loadAudit(selectedCircle.id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCircle?.id, token]);
-
-  async function loadAll() {
-    setStatus("loading");
-    setMessage("");
-    try {
-      const [circleData, summaryData, shareData] = await Promise.all([
-        apiGet<Circle[]>("/family-care/circles/", token),
-        apiGet<DoctorSummary[]>("/family-care/doctor-summaries/", token),
-        apiGet<EmergencyShare[]>("/family-care/emergency-shares/", token)
-      ]);
-      setCircles(circleData);
-      setSelectedCircleId((current) => current ?? circleData[0]?.id ?? null);
-      setSummaries(summaryData);
-      setSelectedSummaryId((current) => current ?? summaryData[0]?.id ?? null);
-      setShares(shareData);
-      setStatus("loaded");
-    } catch {
-      setStatus("error");
-      setMessage("Could not load family care data. Check your session and try again.");
-    }
-  }
-
-  async function loadAudit(circleId: number) {
-    try {
-      const events = await apiGet<AuditEvent[]>(`/family-care/circles/${circleId}/audit/`, token);
-      setAuditEvents(events);
-    } catch {
-      setAuditEvents([]);
-    }
-  }
-
-  async function createCircle(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setStatus("saving");
-    setMessage("");
-    try {
-      const circle = await apiJson<Circle>("/family-care/circles/", {
-        method: "POST",
-        token,
-        body: {
-          name: circleName.trim(),
-          description: circleDescription.trim()
-        }
-      });
-      setCircleName("");
-      setSelectedCircleId(circle.id);
-      await loadAll();
-      setMessage("Care circle created with owner permissions visible in the matrix.");
-    } catch {
-      setStatus("error");
-      setMessage("Could not create the care circle. Add a name and try again.");
-    }
-  }
-
-  async function inviteMember(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!selectedCircle) return;
-    setStatus("saving");
-    setMessage("");
-    try {
-      await apiJson(`/family-care/circles/${selectedCircle.id}/invite/`, {
-        method: "POST",
-        token,
-        body: {
-          display_name: inviteName.trim(),
-          email: inviteEmail.trim(),
-          role: inviteRole,
-          expires_in_days: inviteExpiry
-        }
-      });
-      setInviteName("");
-      setInviteEmail("");
-      await loadAll();
-      setMessage("Invitation created. Default permissions are shown below for review.");
-    } catch {
-      setStatus("error");
-      setMessage("Could not invite that member. Check the name, email, and selected circle.");
-    }
-  }
-
-  async function revokeMember() {
-    if (!selectedCircle || !memberToRevoke) return;
-    setStatus("saving");
-    setMessage("");
-    try {
-      await apiJson<null>(`/family-care/circles/${selectedCircle.id}/members/${memberToRevoke.id}/revoke/`, {
-        method: "POST",
-        token
-      });
-      setMemberToRevoke(null);
-      await loadAll();
-      setMessage("Member access revoked and permissions turned off.");
-    } catch {
-      setStatus("error");
-      setMessage("Could not revoke member access. Refresh and try again.");
-    }
-  }
-
-  async function generateDoctorSummary() {
-    setStatus("saving");
-    setMessage("");
-    try {
-      const summary = await apiJson<DoctorSummary>("/family-care/doctor-summaries/", {
-        method: "POST",
-        token,
-        body: {}
-      });
-      await loadAll();
-      setSelectedSummaryId(summary.id);
-      setView("doctor");
-      setMessage("Doctor summary generated from profile, reports, medicines, trends, symptoms, and journal context.");
-    } catch {
-      setStatus("error");
-      setMessage("Could not generate a doctor summary. Add more health context or try again.");
-    }
-  }
-
-  async function createEmergencyShare() {
-    setStatus("saving");
-    setMessage("");
-    try {
-      await apiJson<EmergencyShare>("/family-care/emergency-shares/", {
-        method: "POST",
-        token,
-        body: { expires_in_hours: shareHours }
-      });
-      await loadAll();
-      setView("emergency");
-      setMessage("Emergency share created. Anyone with the link can view it until it expires or is revoked.");
-    } catch {
-      setStatus("error");
-      setMessage("Could not create the emergency share. Review the expiry window and try again.");
-    }
-  }
-
-  async function revokeShare() {
-    if (!shareToRevoke) return;
-    setStatus("saving");
-    setMessage("");
-    try {
-      await apiJson<EmergencyShare>(`/family-care/emergency-shares/${shareToRevoke.token}/revoke/`, {
-        method: "POST",
-        token
-      });
-      setShareToRevoke(null);
-      await loadAll();
-      setMessage("Emergency share revoked.");
-    } catch {
-      setStatus("error");
-      setMessage("Could not revoke the emergency share. Refresh and try again.");
-    }
-  }
-
-  if (!isReady || status === "loading") {
-    return (
-      <main className="min-h-screen bg-claro-background p-6">
-        <LoadingState title="Loading family care" />
-      </main>
-    );
-  }
-
-  if (!isSignedIn) {
-    return (
-      <main className="min-h-screen bg-claro-background p-6">
-        <UnauthorizedState
-          action={
-            <button className="min-h-11 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white" type="button" onClick={() => router.push("/signin")}>
-              Sign in
-            </button>
-          }
-        />
-      </main>
-    );
-  }
-
-  return (
-    <main className="min-h-screen bg-claro-background">
-      <PageHeader
-        eyebrow="Family, Doctor, Emergency"
-        title="Permission-First Care Sharing"
-        description="Coordinate care circles, preview doctor-ready summaries, and create time-limited emergency access with clear expiry and revocation controls."
-        actions={
-          <button className="inline-flex min-h-11 items-center gap-2 rounded-md border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700" type="button" onClick={loadAll}>
-            <RefreshCw className="h-4 w-4" aria-hidden />
-            Refresh
-          </button>
-        }
-        notice={
-          <SafetyNotice title="Public emergency link warning" tone="attention">
-            Emergency shares are public to anyone with the link until the expiry time or until you revoke them.
-          </SafetyNotice>
-        }
-      />
-
-      <div className="mx-auto max-w-6xl px-6 py-6 lg:px-8">
-        <SegmentedControl
-          label="Family care mode"
-          options={[
-            { value: "family", label: "Family Care" },
-            { value: "doctor", label: "Doctor Mode" },
-            { value: "emergency", label: "Emergency Mode" }
-          ]}
-          value={view}
-          onChange={setView}
-        />
-        {status === "error" ? <InlineValidation>{message}</InlineValidation> : null}
-        {message && status === "loaded" ? <SuccessLine>{message}</SuccessLine> : null}
-      </div>
-
-      {view === "family" ? (
-        <FamilyCareWorkspace
-          auditEvents={auditEvents}
-          circles={circles}
-          circleDescription={circleDescription}
-          circleName={circleName}
-          inviteEmail={inviteEmail}
-          inviteExpiry={inviteExpiry}
-          inviteName={inviteName}
-          inviteRole={inviteRole}
-          selectedCircle={selectedCircle}
-          selectedCircleId={selectedCircle?.id ?? null}
-          status={status}
-          onCircleDescriptionChange={setCircleDescription}
-          onCircleNameChange={setCircleName}
-          onCircleSelect={setSelectedCircleId}
-          onCreateCircle={createCircle}
-          onInviteEmailChange={setInviteEmail}
-          onInviteExpiryChange={setInviteExpiry}
-          onInviteNameChange={setInviteName}
-          onInviteRoleChange={setInviteRole}
-          onInviteSubmit={inviteMember}
-          onRevokeMember={setMemberToRevoke}
-        />
-      ) : null}
-
-      {view === "doctor" ? (
-        <DoctorWorkspace
-          selectedSummary={selectedSummary}
-          summaries={summaries}
-          status={status}
-          onGenerate={generateDoctorSummary}
-          onPrint={() => window.print()}
-          onSummarySelect={setSelectedSummaryId}
-        />
-      ) : null}
-
-      {view === "emergency" ? (
-        <EmergencyWorkspace
-          activeShare={activeShare}
-          shareHours={shareHours}
-          shares={shares}
-          status={status}
-          onCreateShare={createEmergencyShare}
-          onPrint={() => window.print()}
-          onRevokeShare={setShareToRevoke}
-          onShareHoursChange={setShareHours}
-        />
-      ) : null}
-
-      <ConfirmDialog
-        title="Revoke member access?"
-        message={`This will turn off all permissions for ${memberToRevoke?.display_name ?? "this member"} and mark the membership revoked.`}
-        open={Boolean(memberToRevoke)}
-        onCancel={() => setMemberToRevoke(null)}
-        onConfirm={revokeMember}
-        confirmLabel="Revoke access"
-      />
-      <RevokeShareDialog
-        share={shareToRevoke}
-        onCancel={() => setShareToRevoke(null)}
-        onConfirm={revokeShare}
-      />
-    </main>
-  );
+function initials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-function FamilyCareWorkspace({
-  auditEvents,
-  circles,
-  circleDescription,
-  circleName,
-  inviteEmail,
-  inviteExpiry,
-  inviteName,
-  inviteRole,
-  selectedCircle,
-  selectedCircleId,
-  status,
-  onCircleDescriptionChange,
-  onCircleNameChange,
-  onCircleSelect,
-  onCreateCircle,
-  onInviteEmailChange,
-  onInviteExpiryChange,
-  onInviteNameChange,
-  onInviteRoleChange,
-  onInviteSubmit,
-  onRevokeMember
-}: {
-  auditEvents: AuditEvent[];
-  circles: Circle[];
-  circleDescription: string;
-  circleName: string;
-  inviteEmail: string;
-  inviteExpiry: number;
-  inviteName: string;
-  inviteRole: string;
-  selectedCircle: Circle | null;
-  selectedCircleId: number | null;
-  status: string;
-  onCircleDescriptionChange: (value: string) => void;
-  onCircleNameChange: (value: string) => void;
-  onCircleSelect: (value: number) => void;
-  onCreateCircle: (event: FormEvent<HTMLFormElement>) => void;
-  onInviteEmailChange: (value: string) => void;
-  onInviteExpiryChange: (value: number) => void;
-  onInviteNameChange: (value: string) => void;
-  onInviteRoleChange: (value: string) => void;
-  onInviteSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  onRevokeMember: (member: Membership) => void;
-}) {
-  return (
-    <div className="mx-auto grid max-w-6xl gap-6 px-6 pb-8 lg:grid-cols-[340px_minmax(0,1fr)] lg:px-8">
-      <aside className="space-y-6">
-        <CareCircleList circles={circles} selectedCircleId={selectedCircleId} onSelect={onCircleSelect} />
-        <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={onCreateCircle}>
-          <SectionHeader icon={Users} title="Create Circle" description="A circle starts with owner permissions and can receive invited members." />
-          <div className="mt-5 space-y-4">
-            <FormField label="Circle name">
-              <input className={inputClass} value={circleName} onChange={(event) => onCircleNameChange(event.target.value)} required />
-            </FormField>
-            <FormField label="Description">
-              <textarea className={inputClass} rows={3} value={circleDescription} onChange={(event) => onCircleDescriptionChange(event.target.value)} />
-            </FormField>
-            <button className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white disabled:opacity-70" type="submit" disabled={status === "saving"}>
-              {status === "saving" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Users className="h-4 w-4" aria-hidden />}
-              Create circle
-            </button>
-          </div>
-        </form>
-        <InviteMemberForm
-          disabled={!selectedCircle || status === "saving"}
-          email={inviteEmail}
-          expiry={inviteExpiry}
-          name={inviteName}
-          role={inviteRole}
-          onEmailChange={onInviteEmailChange}
-          onExpiryChange={onInviteExpiryChange}
-          onNameChange={onInviteNameChange}
-          onRoleChange={onInviteRoleChange}
-          onSubmit={onInviteSubmit}
-        />
-      </aside>
-
-      <section className="space-y-6">
-        <PermissionNotice title="Actual permissions are visible">
-          Role presets only set defaults. Review each allowed area, expiry, and status before relying on a shared care workflow.
-        </PermissionNotice>
-        {selectedCircle ? (
-          <>
-            <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-              <SectionHeader
-                icon={ShieldCheck}
-                title={`${selectedCircle.name} Permissions`}
-                description={`${selectedCircle.memberships.length} member(s), updated ${formatDateTime(selectedCircle.updated_at)}.`}
-              />
-              <PermissionMatrix members={selectedCircle.memberships} onRevokeMember={onRevokeMember} />
-            </section>
-            <AccessAuditList events={auditEvents} />
-          </>
-        ) : (
-          <EmptyState title="No care circle yet" message="Create a circle to define family roles, permissions, invitations, and audit history." />
-        )}
-      </section>
-    </div>
-  );
-}
-
-function CareCircleList({
-  circles,
-  selectedCircleId,
-  onSelect
-}: {
-  circles: Circle[];
-  selectedCircleId: number | null;
-  onSelect: (id: number) => void;
-}) {
-  return (
-    <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-      <SectionHeader icon={Users} title="Care Circles" description="Select a circle to inspect members and exact permissions." />
-      <div className="mt-4 space-y-3">
-        {circles.length ? (
-          circles.map((circle) => {
-            const activeMembers = circle.memberships.filter((member) => member.status === "active").length;
-            return (
-              <button
-                className={cn(
-                  "w-full rounded-md border p-4 text-left transition",
-                  selectedCircleId === circle.id ? "border-claro-blue bg-blue-50" : "border-claro-border bg-white hover:bg-slate-50"
-                )}
-                key={circle.id}
-                type="button"
-                onClick={() => onSelect(circle.id)}
-              >
-                <span className="block font-semibold text-claro-ink">{circle.name}</span>
-                <span className="mt-1 block text-sm leading-6 text-slate-600">{circle.description || "No description added."}</span>
-                <span className="mt-3 flex flex-wrap gap-2">
-                  <StatusBadge tone="info">{circle.memberships.length} total</StatusBadge>
-                  <StatusBadge tone={activeMembers ? "success" : "neutral"}>{activeMembers} active</StatusBadge>
-                </span>
-              </button>
-            );
-          })
-        ) : (
-          <EmptyState title="No circles" message="Create the first trusted care circle to begin sharing." />
-        )}
-      </div>
-    </section>
-  );
-}
-
-function MemberRoleBadge({ role, status }: { role: string; status: string }) {
-  const statusTone = status === "active" ? "success" : status === "revoked" ? "risk" : "attention";
-  return (
-    <span className="inline-flex flex-wrap items-center gap-2">
-      <StatusBadge tone="info">{role.replaceAll("_", " ")}</StatusBadge>
-      <StatusBadge tone={statusTone}>{status}</StatusBadge>
-    </span>
-  );
-}
-
-function PermissionMatrix({
-  members,
-  onRevokeMember
-}: {
-  members: Membership[];
-  onRevokeMember: (member: Membership) => void;
-}) {
-  return (
-    <div className="mt-5">
-      <div className="hidden overflow-x-auto lg:block">
-        <table className="min-w-full border-separate border-spacing-0 text-left text-sm">
-          <thead>
-            <tr>
-              <th className="sticky left-0 z-10 border-b border-claro-border bg-white px-3 py-3 font-semibold text-claro-ink">Member</th>
-              {permissionColumns.map((column) => (
-                <th className="border-b border-claro-border px-3 py-3 font-semibold text-claro-ink" key={column.key}>
-                  {column.label}
-                </th>
-              ))}
-              <th className="border-b border-claro-border px-3 py-3 font-semibold text-claro-ink">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {members.map((member) => (
-              <tr key={member.id}>
-                <td className="sticky left-0 z-10 border-b border-claro-border bg-white px-3 py-4 align-top">
-                  <p className="font-semibold text-claro-ink">{member.display_name}</p>
-                  <p className="mt-1 text-xs text-slate-500">{member.email || "No email"}</p>
-                  <div className="mt-2">
-                    <MemberRoleBadge role={member.role} status={member.status} />
-                  </div>
-                </td>
-                {permissionColumns.map((column) => (
-                  <td className="min-w-[150px] border-b border-claro-border px-3 py-4 align-top" key={column.key}>
-                    <PermissionCell grant={findGrant(member, column.key)} />
-                  </td>
-                ))}
-                <td className="border-b border-claro-border px-3 py-4 align-top">
-                  <button
-                    className="inline-flex min-h-10 items-center gap-2 rounded-md border border-rose-200 px-3 text-sm font-semibold text-claro-rose disabled:opacity-50"
-                    type="button"
-                    disabled={member.role === "owner" || member.status === "revoked"}
-                    onClick={() => onRevokeMember(member)}
-                  >
-                    <Trash2 className="h-4 w-4" aria-hidden />
-                    Revoke
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="space-y-4 lg:hidden">
-        {members.map((member) => (
-          <article className="rounded-md border border-claro-border p-4" key={member.id}>
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="font-semibold text-claro-ink">{member.display_name}</h3>
-                <p className="mt-1 text-sm text-slate-600">{member.email || "No email"}</p>
-              </div>
-              <MemberRoleBadge role={member.role} status={member.status} />
-            </div>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              {permissionColumns.map((column) => (
-                <div className="rounded-md bg-claro-muted p-3" key={column.key}>
-                  <p className="text-sm font-semibold text-claro-ink">{column.label}</p>
-                  <PermissionCell grant={findGrant(member, column.key)} />
-                </div>
-              ))}
-            </div>
-            <button
-              className="mt-4 inline-flex min-h-10 items-center gap-2 rounded-md border border-rose-200 px-3 text-sm font-semibold text-claro-rose disabled:opacity-50"
-              type="button"
-              disabled={member.role === "owner" || member.status === "revoked"}
-              onClick={() => onRevokeMember(member)}
-            >
-              <Trash2 className="h-4 w-4" aria-hidden />
-              Revoke access
-            </button>
-          </article>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function PermissionCell({ grant }: { grant?: PermissionGrant }) {
-  if (!grant) {
-    return (
-      <div className="space-y-1">
-        <StatusBadge tone="neutral">
-          <X className="mr-1 h-3.5 w-3.5" aria-hidden />
-          Not allowed
-        </StatusBadge>
-        <p className="text-xs leading-5 text-slate-500">No grant recorded.</p>
-      </div>
-    );
-  }
-  return (
-    <div className="space-y-1">
-      <StatusBadge tone={grant.is_allowed ? "success" : "neutral"}>
-        {grant.is_allowed ? <Check className="mr-1 h-3.5 w-3.5" aria-hidden /> : <X className="mr-1 h-3.5 w-3.5" aria-hidden />}
-        {grant.is_allowed ? "Allowed" : "Not allowed"}
-      </StatusBadge>
-      <p className="text-xs leading-5 text-slate-500">Granted by owner</p>
-      <p className="text-xs leading-5 text-slate-500">Changed {formatDateTime(grant.created_at)}</p>
-      <p className="text-xs leading-5 text-slate-500">
-        {grant.expires_at ? `Expires ${formatDateTime(grant.expires_at)} (${relativeTime(grant.expires_at)})` : "No expiry"}
-      </p>
-    </div>
-  );
-}
-
-function InviteMemberForm({
-  disabled,
-  email,
-  expiry,
-  name,
-  role,
-  onEmailChange,
-  onExpiryChange,
-  onNameChange,
-  onRoleChange,
-  onSubmit
-}: {
-  disabled: boolean;
-  email: string;
-  expiry: number;
-  name: string;
-  role: string;
-  onEmailChange: (value: string) => void;
-  onExpiryChange: (value: number) => void;
-  onNameChange: (value: string) => void;
-  onRoleChange: (value: string) => void;
-  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-}) {
-  return (
-    <form className="rounded-md border border-claro-border bg-white p-5 shadow-panel" onSubmit={onSubmit}>
-      <SectionHeader icon={UserPlus} title="Invite Member" description="Invitations expire, and role defaults remain reviewable in the permission matrix." />
-      <div className="mt-5 space-y-4">
-        <FormField label="Display name">
-          <input className={inputClass} value={name} onChange={(event) => onNameChange(event.target.value)} required />
-        </FormField>
-        <FormField label="Email">
-          <input className={inputClass} type="email" value={email} onChange={(event) => onEmailChange(event.target.value)} />
-        </FormField>
-        <FormField label="Role preset">
-          <select className={inputClass} value={role} onChange={(event) => onRoleChange(event.target.value)}>
-            {roleOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </FormField>
-        <FormField label={`Invite expiry: ${expiry} days`}>
-          <input className="w-full accent-claro-blue" min={1} max={90} type="range" value={expiry} onChange={(event) => onExpiryChange(Number(event.target.value))} />
-        </FormField>
-        <button className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white disabled:opacity-70" type="submit" disabled={disabled}>
-          <UserPlus className="h-4 w-4" aria-hidden />
-          Send invite
-        </button>
-      </div>
-    </form>
-  );
-}
-
-function AccessAuditList({ events }: { events: AuditEvent[] }) {
-  return (
-    <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-      <SectionHeader icon={CalendarClock} title="Recent Access And Audit" description="Sensitive changes should leave a plain-language trail." />
-      <div className="mt-4 space-y-3">
-        {events.length ? (
-          events.map((event) => (
-            <article className="rounded-md border border-claro-border p-4" key={event.id}>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                <div>
-                  <p className="font-semibold text-claro-ink">{event.action.replaceAll("_", " ")}</p>
-                  <p className="mt-1 text-sm leading-6 text-slate-600">{event.summary || "Access event recorded."}</p>
-                </div>
-                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{formatDateTime(event.created_at)}</p>
-              </div>
-            </article>
-          ))
-        ) : (
-          <EmptyState title="No audit events loaded" message="Create a circle, invite a member, or revoke access to populate this log." />
-        )}
-      </div>
-    </section>
-  );
-}
-
-function DoctorWorkspace({
-  selectedSummary,
-  summaries,
-  status,
-  onGenerate,
-  onPrint,
-  onSummarySelect
-}: {
-  selectedSummary: DoctorSummary | null;
-  summaries: DoctorSummary[];
-  status: string;
-  onGenerate: () => void;
-  onPrint: () => void;
-  onSummarySelect: (id: number) => void;
-}) {
-  return (
-    <div className="mx-auto grid max-w-6xl gap-6 px-6 pb-8 lg:grid-cols-[minmax(0,1fr)_320px] lg:px-8">
-      <section className="space-y-6">
-        <DoctorSummaryPreview summary={selectedSummary} />
-      </section>
-      <aside className="space-y-6">
-        <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-          <SectionHeader icon={Stethoscope} title="Doctor Mode" description="Generate a structured preview with copy-friendly sections." />
-          <div className="mt-5 flex flex-col gap-3">
-            <button className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white disabled:opacity-70" type="button" onClick={onGenerate} disabled={status === "saving"}>
-              {status === "saving" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <FileHeart className="h-4 w-4" aria-hidden />}
-              Generate summary
-            </button>
-            <button className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-700" type="button" onClick={onPrint}>
-              <Printer className="h-4 w-4" aria-hidden />
-              Print
-            </button>
-            <button className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-500" type="button" disabled>
-              <Clipboard className="h-4 w-4" aria-hidden />
-              PDF export later
-            </button>
-          </div>
-        </section>
-        <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-          <SectionHeader title="Saved Summaries" description="Select a generated summary to preview." />
-          <div className="mt-4 space-y-2">
-            {summaries.length ? (
-              summaries.map((summary) => (
-                <button className="w-full rounded-md border border-claro-border p-3 text-left hover:bg-slate-50" key={summary.id} type="button" onClick={() => onSummarySelect(summary.id)}>
-                  <span className="block font-semibold text-claro-ink">{summary.title}</span>
-                  <span className="mt-1 block text-sm text-slate-600">{formatDateTime(summary.generated_at)}</span>
-                </button>
-              ))
-            ) : (
-              <EmptyState title="No summaries yet" message="Generate a doctor summary to preview structured care context." />
-            )}
-          </div>
-        </section>
-      </aside>
-    </div>
-  );
-}
-
-function DoctorSummaryPreview({ summary }: { summary: DoctorSummary | null }) {
-  const payload = summary?.summary_payload ?? {};
-  const sections = [
-    { title: "Patient Identity", value: payload.patient_identity },
-    { title: "Allergies", value: payload.allergies },
-    { title: "Known Conditions", value: payload.known_conditions },
-    { title: "Current Medicines", value: payload.current_medicines },
-    { title: "Recent Reports", value: payload.recent_reports },
-    { title: "Trends And Risk Factors", value: { important_biomarker_trends: payload.important_biomarker_trends, risk_factors: payload.risk_factors } },
-    { title: "Symptoms And Journal", value: { symptoms: payload.symptoms, journal_patterns: payload.journal_patterns } },
-    { title: "Questions For Doctor", value: summary?.questions_for_doctor ?? [] }
-  ];
-
-  if (!summary) {
-    return <EmptyState title="No doctor summary selected" message="Generate a summary to see patient basics, medicines, reports, trends, symptoms, questions, and metadata." />;
-  }
-
-  return (
-    <article className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <p className="text-sm font-semibold uppercase tracking-wide text-claro-mint">Doctor Summary Preview</p>
-          <h2 className="mt-2 text-2xl font-semibold text-claro-ink">{summary.title}</h2>
-          <p className="mt-2 text-sm leading-6 text-slate-600">
-            Generated {formatDateTime(summary.generated_at)} using {summary.model_name} and {summary.prompt_version}.
-          </p>
-        </div>
-        <StatusBadge tone="attention">Not a diagnosis</StatusBadge>
-      </div>
-      <div className="mt-5 grid gap-3 lg:hidden">
-        {sections.map((section) => (
-          <a className="rounded-md border border-claro-border px-3 py-2 text-sm font-semibold text-claro-blue" href={`#${slugify(section.title)}`} key={section.title}>
-            {section.title}
-          </a>
-        ))}
-      </div>
-      <div className="mt-6 space-y-4">
-        {sections.map((section) => (
-          <DoctorSummarySection key={section.title} title={section.title} value={section.value} />
-        ))}
-      </div>
-      <SafetyNotice title="Clinical review required" tone="info">
-        This summary is preparation material only. A qualified clinician should verify every item before making care decisions.
-      </SafetyNotice>
-    </article>
-  );
-}
-
-function DoctorSummarySection({ title, value }: { title: string; value: unknown }) {
-  return (
-    <section className="rounded-md border border-claro-border p-4" id={slugify(title)}>
-      <h3 className="font-semibold text-claro-ink">{title}</h3>
-      <div className="mt-3 text-sm leading-6 text-slate-700">
-        <StructuredValue value={value} />
-      </div>
-    </section>
-  );
-}
-
-function EmergencyWorkspace({
-  activeShare,
-  shareHours,
-  shares,
-  status,
-  onCreateShare,
-  onPrint,
-  onRevokeShare,
-  onShareHoursChange
-}: {
-  activeShare: EmergencyShare | null;
-  shareHours: number;
-  shares: EmergencyShare[];
-  status: string;
-  onCreateShare: () => void;
-  onPrint: () => void;
-  onRevokeShare: (share: EmergencyShare) => void;
-  onShareHoursChange: (value: number) => void;
-}) {
-  return (
-    <div className="mx-auto grid max-w-6xl gap-6 px-6 pb-8 lg:grid-cols-[minmax(0,1fr)_360px] lg:px-8">
-      <section className="space-y-6">
-        <EmergencyProfileReview profile={activeShare?.profile_payload ?? null} />
-        <section className="rounded-md border border-amber-200 bg-amber-50 p-5 text-amber-950">
-          <div className="flex gap-3">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden />
-            <div>
-              <h2 className="font-semibold">Emergency shares are public links</h2>
-              <p className="mt-2 text-sm leading-6">
-                Anyone who receives the link or QR code can view the emergency profile until the exact expiry time or revocation.
-              </p>
-            </div>
-          </div>
-        </section>
-        <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-          <SectionHeader icon={ShieldCheck} title="Senior Mode Emergency Access" description="A simplified one-click flow creates a short-lived share and keeps revoke controls visible." />
-          <button className="mt-5 inline-flex min-h-14 w-full items-center justify-center gap-3 rounded-md bg-claro-critical px-5 text-base font-semibold text-white disabled:opacity-70 sm:w-auto" type="button" onClick={onCreateShare} disabled={status === "saving"}>
-            {status === "saving" ? <Loader2 className="h-5 w-5 animate-spin" aria-hidden /> : <QrCode className="h-5 w-5" aria-hidden />}
-            Create emergency QR now
-          </button>
-        </section>
-      </section>
-      <aside className="space-y-6">
-        <EmergencySharePanel
-          activeShare={activeShare}
-          shareHours={shareHours}
-          shares={shares}
-          status={status}
-          onCreateShare={onCreateShare}
-          onPrint={onPrint}
-          onRevokeShare={onRevokeShare}
-          onShareHoursChange={onShareHoursChange}
-        />
-      </aside>
-    </div>
-  );
-}
-
-function EmergencyProfileReview({ profile }: { profile: Record<string, unknown> | null }) {
-  const reviewItems = [
-    { label: "Blood group", value: profile?.blood_group || "Not recorded" },
-    { label: "Active medicines", value: profile?.current_medicines },
-    { label: "Allergies", value: profile?.allergies },
-    { label: "Known conditions", value: profile?.known_diseases },
-    { label: "Emergency contacts", value: profile?.emergency_contacts },
-    { label: "Safety notes", value: profile?.safety_notes }
-  ];
-
-  return (
-    <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-      <SectionHeader icon={FileHeart} title="Review Emergency Profile" description="Confirm the essentials before creating a public time-limited share." />
-      <div className="mt-5 grid gap-4 md:grid-cols-2">
-        {reviewItems.map((item) => (
-          <article className="rounded-md border border-claro-border p-4" key={item.label}>
-            <h3 className="font-semibold text-claro-ink">{item.label}</h3>
-            <div className="mt-2 text-sm leading-6 text-slate-700">
-              <StructuredValue value={item.value} compact />
-            </div>
-          </article>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-function EmergencySharePanel({
-  activeShare,
-  shareHours,
-  shares,
-  status,
-  onCreateShare,
-  onPrint,
-  onRevokeShare,
-  onShareHoursChange
-}: {
-  activeShare: EmergencyShare | null;
-  shareHours: number;
-  shares: EmergencyShare[];
-  status: string;
-  onCreateShare: () => void;
-  onPrint: () => void;
-  onRevokeShare: (share: EmergencyShare) => void;
-  onShareHoursChange: (value: number) => void;
-}) {
-  return (
-    <section className="rounded-md border border-claro-border bg-white p-5 shadow-panel">
-      <SectionHeader icon={QrCode} title="Share Link And QR" description="Create, print, inspect expiry, and revoke emergency access." />
-      <div className="mt-5 space-y-5">
-        <FormField label={`Share duration: ${shareHours} hours`}>
-          <input className="w-full accent-claro-blue" min={1} max={168} type="range" value={shareHours} onChange={(event) => onShareHoursChange(Number(event.target.value))} />
-        </FormField>
-        <button className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-md bg-claro-blue px-4 text-sm font-semibold text-white disabled:opacity-70" type="button" onClick={onCreateShare} disabled={status === "saving"}>
-          {status === "saving" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <QrCode className="h-4 w-4" aria-hidden />}
-          Create share
-        </button>
-        {activeShare ? (
-          <div className="rounded-md border border-claro-border p-4">
-            <QrDisplay value={publicEmergencyUrl(activeShare.token)} />
-            <div className="mt-4 space-y-2 text-sm leading-6 text-slate-700">
-              <p className="break-all font-medium text-claro-ink">{publicEmergencyUrl(activeShare.token)}</p>
-              <p>Expires {formatDateTime(activeShare.expires_at)} ({relativeTime(activeShare.expires_at)}).</p>
-              <p>Last accessed: {activeShare.last_accessed_at ? formatDateTime(activeShare.last_accessed_at) : "Not accessed yet"}.</p>
-            </div>
-            <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <button className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-700" type="button" onClick={onPrint}>
-                <Printer className="h-4 w-4" aria-hidden />
-                Print profile
-              </button>
-              <button className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-claro-rose px-4 text-sm font-semibold text-white disabled:opacity-50" type="button" disabled={!activeShare.is_active || activeShare.is_expired} onClick={() => onRevokeShare(activeShare)}>
-                <Trash2 className="h-4 w-4" aria-hidden />
-                Revoke
-              </button>
-            </div>
-          </div>
-        ) : (
-          <EmptyState title="No emergency share" message="Create a share to display a QR-style access panel, link, expiry, and revoke control." />
-        )}
-        <div className="space-y-2">
-          <h3 className="font-semibold text-claro-ink">Recent shares</h3>
-          {shares.slice(0, 4).map((share) => (
-            <article className="rounded-md border border-claro-border p-3" key={share.token}>
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="font-semibold text-claro-ink">{share.label}</p>
-                  <p className="mt-1 text-xs text-slate-500">{formatDateTime(share.created_at)}</p>
-                </div>
-                <StatusBadge tone={share.is_active && !share.is_expired ? "success" : "neutral"}>
-                  {share.is_active && !share.is_expired ? "active" : share.is_expired ? "expired" : "revoked"}
-                </StatusBadge>
-              </div>
-            </article>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function QrDisplay({ value }: { value: string }) {
-  const cells = Array.from({ length: 49 }, (_, index) => {
-    const charCode = value.charCodeAt(index % value.length);
-    return (charCode + index) % 3 !== 0;
-  });
-  return (
-    <div className="mx-auto grid h-56 w-56 grid-cols-7 gap-1 rounded-md border border-claro-border bg-white p-4" aria-label="Emergency QR code preview">
-      {cells.map((filled, index) => (
-        <span className={cn("rounded-sm", filled ? "bg-claro-ink" : "bg-white")} key={index} />
-      ))}
-    </div>
-  );
-}
-
-function RevokeShareDialog({
-  share,
-  onCancel,
-  onConfirm
-}: {
-  share: EmergencyShare | null;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <ConfirmDialog
-      title="Revoke emergency share?"
-      message={`The link for ${share?.label ?? "this emergency profile"} will stop working immediately, even before its expiry time.`}
-      open={Boolean(share)}
-      onCancel={onCancel}
-      onConfirm={onConfirm}
-      confirmLabel="Revoke share"
-    />
-  );
-}
-
-function StructuredValue({ compact = false, value }: { compact?: boolean; value: unknown }) {
-  if (value === null || value === undefined || value === "") {
-    return <p className="text-slate-500">Not recorded.</p>;
-  }
-  if (Array.isArray(value)) {
-    if (!value.length) return <p className="text-slate-500">No items recorded.</p>;
-    return (
-      <ul className={cn("space-y-2", compact && "space-y-1")}>
-        {value.map((item, index) => (
-          <li className="rounded-md bg-claro-muted p-3" key={index}>
-            <StructuredValue value={item} compact />
-          </li>
-        ))}
-      </ul>
-    );
-  }
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).filter(([, entryValue]) => entryValue !== null && entryValue !== undefined && entryValue !== "");
-    if (!entries.length) return <p className="text-slate-500">No details recorded.</p>;
-    return (
-      <dl className="grid gap-2">
-        {entries.map(([key, entryValue]) => (
-          <div className="grid gap-1 sm:grid-cols-[170px_minmax(0,1fr)]" key={key}>
-            <dt className="font-medium capitalize text-slate-500">{key.replaceAll("_", " ")}</dt>
-            <dd className="min-w-0">
-              {typeof entryValue === "object" ? <StructuredValue value={entryValue} compact /> : String(entryValue)}
-            </dd>
-          </div>
-        ))}
-      </dl>
-    );
-  }
-  return <p>{String(value)}</p>;
-}
-
-function findGrant(member: Membership, key: PermissionKey) {
-  return member.permission_grants.find((grant) => grant.permission === key);
-}
-
-function publicEmergencyUrl(token: string) {
-  return `${API_URL}/family-care/emergency-shares/${token}/public/`;
-}
-
-function formatDateTime(value: string) {
-  return new Date(value).toLocaleString(undefined, {
-    day: "numeric",
+function formatDateTime(iso?: string | null) {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString(undefined, {
     month: "short",
+    day: "numeric",
     year: "numeric",
     hour: "numeric",
     minute: "2-digit"
   });
 }
 
-function formatDate(value: string) {
-  return new Date(value).toLocaleDateString(undefined, {
-    day: "numeric",
-    month: "short",
-    year: "numeric"
-  });
+function statusPillClasses(status: string) {
+  const s = status.toLowerCase();
+  if (s === "active" || s === "good" || s === "stable" || s === "improving") {
+    return "bg-emerald-50 text-emerald-700 ring-emerald-200/80";
+  }
+  if (s === "invited" || s === "pending" || s === "needs_attention" || s === "moderate") {
+    return "bg-amber-50 text-amber-800 ring-amber-200/80";
+  }
+  if (s === "revoked" || s === "critical" || s === "high" || s === "worsening" || s === "severe") {
+    return "bg-rose-50 text-rose-700 ring-rose-200/80";
+  }
+  return "bg-slate-100 text-slate-600 ring-slate-200/80";
 }
 
-function relativeTime(value: string) {
-  const diff = new Date(value).getTime() - Date.now();
-  const abs = Math.abs(diff);
-  const hours = Math.round(abs / (1000 * 60 * 60));
-  const days = Math.round(abs / (1000 * 60 * 60 * 24));
-  const unitValue = hours < 36 ? hours : days;
-  const unit = hours < 36 ? "hour" : "day";
-  const suffix = unitValue === 1 ? unit : `${unit}s`;
-  return diff >= 0 ? `in ${unitValue} ${suffix}` : `${unitValue} ${suffix} ago`;
+function humanizeFlag(flag: string) {
+  if (flag.startsWith("taking_expired_rx:")) {
+    return `Marked active on expired prescription: ${flag.split(":")[1]}`;
+  }
+  if (flag.startsWith("stopped_for_side_effect:")) {
+    return `Previously stopped for side effects: ${flag.split(":")[1]}`;
+  }
+  if (flag === "feels_worse_despite_stable_metrics") {
+    return "Feels worse despite steady logged numbers";
+  }
+  if (flag === "feels_better_despite_worsening_metrics") {
+    return "Feels better while some logged metrics slipped";
+  }
+  return flag.replaceAll("_", " ");
 }
 
-function slugify(value: string) {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+function extractApiError(err: unknown, fallback: string) {
+  if (err && typeof err === "object" && "details" in err) {
+    const details = (err as { details?: unknown }).details;
+    if (details && typeof details === "object" && "detail" in details) {
+      return String((details as { detail: unknown }).detail);
+    }
+  }
+  return fallback;
+}
+
+function FamilyCareContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const inviteQueryToken = searchParams.get("invite") ?? "";
+  const { token, user, isReady } = useSession();
+
+  const [tab, setTab] = useState<TabKey>("circle");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  // Data state
+  const [circles, setCircles] = useState<FamilyCircle[]>([]);
+  const [selectedCircleId, setSelectedCircleId] = useState<number | null>(null);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [pendingInvites, setPendingInvites] = useState<PendingInvite[]>([]);
+  const [urlInvitePreview, setUrlInvitePreview] = useState<InvitePreview | null>(null);
+  const [sharedList, setSharedList] = useState<SharedPersonCard[]>([]);
+  const [selectedSharedId, setSelectedSharedId] = useState<number | null>(null);
+  const [sharedOverview, setSharedOverview] = useState<SharedOverview | null>(null);
+  const [sharedLoading, setSharedLoading] = useState(false);
+
+  const [summaries, setSummaries] = useState<DoctorSummary[]>([]);
+  const [selectedSummaryId, setSelectedSummaryId] = useState<number | null>(null);
+  const [generatingSummary, setGeneratingSummary] = useState(false);
+
+  const [emergencyPreview, setEmergencyPreview] = useState<EmergencyProfile | null>(null);
+  const [emergencyShares, setEmergencyShares] = useState<EmergencyShare[]>([]);
+  const [shareLabel, setShareLabel] = useState("Emergency profile");
+  const [shareHours, setShareHours] = useState(72);
+  const [creatingShare, setCreatingShare] = useState(false);
+
+  // UI state
+  const [expandedMemberId, setExpandedMemberId] = useState<number | null>(null);
+  const [togglingKey, setTogglingKey] = useState<string>("");
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string>("");
+
+  // Modals
+  const [circleModalOpen, setCircleModalOpen] = useState(false);
+  const [circleName, setCircleName] = useState("");
+  const [circleDesc, setCircleDesc] = useState("");
+  const [savingCircle, setSavingCircle] = useState(false);
+
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [inviteName, setInviteName] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<Exclude<RoleKey, "owner">>("caregiver");
+  const [sendingInvite, setSendingInvite] = useState(false);
+
+  const [revokeMemberTarget, setRevokeMemberTarget] = useState<Membership | null>(null);
+  const [revokeShareTarget, setRevokeShareTarget] = useState<EmergencyShare | null>(null);
+  const [inviteActionLoading, setInviteActionLoading] = useState<string>("");
+
+  const activeCircle = useMemo(
+    () => circles.find((c) => c.id === selectedCircleId) ?? circles[0] ?? null,
+    [circles, selectedCircleId]
+  );
+
+  const activeSummary = useMemo(
+    () => summaries.find((s) => s.id === selectedSummaryId) ?? summaries[0] ?? null,
+    [summaries, selectedSummaryId]
+  );
+
+  const loadAll = useCallback(async (authToken: string) => {
+    setError("");
+    const [circlesRes, pendingRes, sharedRes, summariesRes, sharesRes, previewRes] =
+      await Promise.allSettled([
+        apiGet<FamilyCircle[]>("/family-care/circles/", authToken),
+        apiGet<PendingInvite[]>("/family-care/invitations/pending/", authToken),
+        apiGet<SharedPersonCard[]>("/family-care/shared-with-me/", authToken),
+        apiGet<DoctorSummary[]>("/family-care/doctor-summaries/", authToken),
+        apiGet<EmergencyShare[]>("/family-care/emergency-shares/", authToken),
+        apiGet<EmergencyProfile>("/family-care/emergency-shares/preview/", authToken)
+      ]);
+
+    const failed: string[] = [];
+
+    if (circlesRes.status === "fulfilled") {
+      setCircles(circlesRes.value);
+      setSelectedCircleId((prev) =>
+        prev && circlesRes.value.some((c) => c.id === prev) ? prev : circlesRes.value[0]?.id ?? null
+      );
+    } else {
+      failed.push("care circles");
+    }
+
+    if (pendingRes.status === "fulfilled") {
+      setPendingInvites(pendingRes.value);
+    } else {
+      failed.push("pending invitations");
+    }
+
+    if (sharedRes.status === "fulfilled") {
+      setSharedList(sharedRes.value);
+    } else {
+      failed.push("shared profiles");
+    }
+
+    if (summariesRes.status === "fulfilled") {
+      setSummaries(summariesRes.value);
+      setSelectedSummaryId((prev) =>
+        prev && summariesRes.value.some((s) => s.id === prev) ? prev : summariesRes.value[0]?.id ?? null
+      );
+    } else {
+      failed.push("doctor summaries");
+    }
+
+    if (sharesRes.status === "fulfilled") {
+      setEmergencyShares(sharesRes.value);
+    } else {
+      failed.push("emergency cards");
+    }
+
+    if (previewRes.status === "fulfilled") {
+      setEmergencyPreview(previewRes.value);
+    } else {
+      failed.push("emergency preview");
+    }
+
+    if (failed.length) {
+      setError(`Could not load ${failed.join(", ")}. Please refresh or try again.`);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isReady) return;
+    if (!token) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    loadAll(token)
+      .catch((err) => setError(extractApiError(err, "Unable to load Family Care right now.")))
+      .finally(() => setLoading(false));
+  }, [isReady, token, loadAll]);
+
+  // Load invite preview when URL contains ?invite=TOKEN
+  useEffect(() => {
+    if (!token || !inviteQueryToken) {
+      setUrlInvitePreview(null);
+      return;
+    }
+    apiGet<InvitePreview>(
+      `/family-care/invitations/${encodeURIComponent(inviteQueryToken)}/preview/`,
+      token
+    )
+      .then((preview) => {
+        if (preview.status === "pending" && !preview.is_expired) {
+          setUrlInvitePreview(preview);
+        } else {
+          setUrlInvitePreview(null);
+          setError(
+            preview.is_expired
+              ? "That invitation link has expired."
+              : "That invitation is no longer pending."
+          );
+        }
+      })
+      .catch(() => {
+        setUrlInvitePreview(null);
+      });
+  }, [token, inviteQueryToken]);
+
+  // Load audit events when selected circle changes
+  useEffect(() => {
+    if (!token || !activeCircle) {
+      setAuditEvents([]);
+      return;
+    }
+    apiGet<AuditEvent[]>(`/family-care/circles/${activeCircle.id}/audit/`, token)
+      .then(setAuditEvents)
+      .catch(() => setAuditEvents([]));
+  }, [token, activeCircle?.id]);
+
+  // Load shared overview when selecting a loved one
+  async function openSharedPerson(membershipId: number) {
+    if (!token) return;
+    setSelectedSharedId(membershipId);
+    setSharedLoading(true);
+    setError("");
+    try {
+      const overview = await apiGet<SharedOverview>(
+        `/family-care/shared-with-me/${membershipId}/overview/`,
+        token
+      );
+      setSharedOverview(overview);
+    } catch (err) {
+      setError(extractApiError(err, "Could not load this loved one's shared health overview."));
+      setSharedOverview(null);
+    } finally {
+      setSharedLoading(false);
+    }
+  }
+
+  function flashNotice(message: string) {
+    setNotice(message);
+    window.setTimeout(() => setNotice((prev) => (prev === message ? "" : prev)), 4000);
+  }
+
+  async function copyText(id: string, text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      flashNotice(`${label} copied to clipboard.`);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? "" : prev)), 2000);
+    } catch {
+      setError("Could not copy automatically. Please copy the link manually.");
+    }
+  }
+
+  async function handleCreateCircle(event: FormEvent) {
+    event.preventDefault();
+    if (!token || !circleName.trim()) return;
+    setSavingCircle(true);
+    setError("");
+    try {
+      const created = await apiJson<FamilyCircle>("/family-care/circles/", {
+        method: "POST",
+        token,
+        body: { name: circleName.trim(), description: circleDesc.trim() }
+      });
+      setCircleModalOpen(false);
+      setCircleName("");
+      setCircleDesc("");
+      await loadAll(token);
+      setSelectedCircleId(created.id);
+      flashNotice(`Created "${created.name}".`);
+    } catch (err) {
+      setError(extractApiError(err, "Could not create care circle."));
+    } finally {
+      setSavingCircle(false);
+    }
+  }
+
+  async function handleInviteMember(event: FormEvent) {
+    event.preventDefault();
+    if (!token || !activeCircle || !inviteName.trim()) return;
+    setSendingInvite(true);
+    setError("");
+    try {
+      const invitation = await apiJson<{ token: string; invite_path: string }>(
+        `/family-care/circles/${activeCircle.id}/invite/`,
+        {
+          method: "POST",
+          token,
+          body: {
+            display_name: inviteName.trim(),
+            email: inviteEmail.trim(),
+            role: inviteRole,
+            expires_in_days: 14
+          }
+        }
+      );
+      setInviteModalOpen(false);
+      setInviteName("");
+      setInviteEmail("");
+      setInviteRole("caregiver");
+      await loadAll(token);
+      const fullUrl =
+        typeof window !== "undefined"
+          ? `${window.location.origin}${invitation.invite_path}`
+          : invitation.invite_path;
+      await navigator.clipboard?.writeText(fullUrl).catch(() => undefined);
+      flashNotice("Invitation created and link copied! Share it with your loved one.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not send invitation."));
+    } finally {
+      setSendingInvite(false);
+    }
+  }
+
+  async function handleAcceptInvite(inviteToken: string) {
+    if (!token) return;
+    setInviteActionLoading(inviteToken);
+    setError("");
+    try {
+      await apiJson(`/family-care/invitations/${encodeURIComponent(inviteToken)}/accept/`, {
+        method: "POST",
+        token
+      });
+      setUrlInvitePreview(null);
+      if (inviteQueryToken) router.replace("/family");
+      await loadAll(token);
+      setTab("shared");
+      flashNotice("Invitation accepted! You can now view what was shared with you.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not accept invitation."));
+    } finally {
+      setInviteActionLoading("");
+    }
+  }
+
+  async function handleDeclineInvite(inviteToken: string) {
+    if (!token) return;
+    setInviteActionLoading(inviteToken);
+    setError("");
+    try {
+      await apiJson(`/family-care/invitations/${encodeURIComponent(inviteToken)}/decline/`, {
+        method: "POST",
+        token
+      });
+      setUrlInvitePreview(null);
+      if (inviteQueryToken) router.replace("/family");
+      await loadAll(token);
+      flashNotice("Invitation declined.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not decline invitation."));
+    } finally {
+      setInviteActionLoading("");
+    }
+  }
+
+  async function handleTogglePermission(
+    circleId: number,
+    membership: Membership,
+    permission: PermissionKey,
+    nextAllowed: boolean
+  ) {
+    if (!token) return;
+    const key = `${membership.id}:${permission}`;
+    setTogglingKey(key);
+    setError("");
+
+    // Optimistic update
+    setCircles((prev) =>
+      prev.map((circle) =>
+        circle.id !== circleId
+          ? circle
+          : {
+              ...circle,
+              memberships: circle.memberships.map((m) => {
+                if (m.id !== membership.id) return m;
+                const existing = m.permission_grants.find((g) => g.permission === permission);
+                const nextGrants = existing
+                  ? m.permission_grants.map((g) =>
+                      g.permission === permission ? { ...g, is_allowed: nextAllowed } : g
+                    )
+                  : [
+                      ...m.permission_grants,
+                      {
+                        id: Date.now(),
+                        permission,
+                        is_allowed: nextAllowed,
+                        expires_at: null,
+                        created_at: new Date().toISOString()
+                      }
+                    ];
+                return { ...m, permission_grants: nextGrants };
+              })
+            }
+      )
+    );
+
+    try {
+      await apiJson(
+        `/family-care/circles/${circleId}/members/${membership.id}/permissions/`,
+        {
+          method: "POST",
+          token,
+          body: { permission, is_allowed: nextAllowed }
+        }
+      );
+      const updatedAudit = await apiGet<AuditEvent[]>(
+        `/family-care/circles/${circleId}/audit/`,
+        token
+      );
+      setAuditEvents(updatedAudit);
+      flashNotice(
+        `${nextAllowed ? "Enabled" : "Hidden"} ${permission.replaceAll("_", " ")} for ${membership.display_name}.`
+      );
+    } catch (err) {
+      setError(extractApiError(err, "Could not update permission."));
+      await loadAll(token);
+    } finally {
+      setTogglingKey("");
+    }
+  }
+
+  async function handleRevokeMember() {
+    if (!token || !activeCircle || !revokeMemberTarget) return;
+    setError("");
+    try {
+      await apiJson(
+        `/family-care/circles/${activeCircle.id}/members/${revokeMemberTarget.id}/revoke/`,
+        { method: "POST", token }
+      );
+      setRevokeMemberTarget(null);
+      await loadAll(token);
+      flashNotice("Access revoked immediately.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not revoke member."));
+    }
+  }
+
+  async function handleGenerateSummary() {
+    if (!token) return;
+    setGeneratingSummary(true);
+    setError("");
+    try {
+      const created = await apiJson<DoctorSummary>("/family-care/doctor-summaries/", {
+        method: "POST",
+        token,
+        body: {}
+      });
+      setSummaries((prev) => [created, ...prev]);
+      setSelectedSummaryId(created.id);
+      flashNotice("Fresh doctor summary generated.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not generate doctor summary."));
+    } finally {
+      setGeneratingSummary(false);
+    }
+  }
+
+  async function handleCreateEmergencyShare() {
+    if (!token) return;
+    setCreatingShare(true);
+    setError("");
+    try {
+      const created = await apiJson<EmergencyShare>("/family-care/emergency-shares/", {
+        method: "POST",
+        token,
+        body: {
+          expires_in_hours: shareHours,
+          label: shareLabel.trim() || "Emergency profile"
+        }
+      });
+      setEmergencyShares((prev) => [created, ...prev]);
+      flashNotice("Scannable emergency card is ready.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not create emergency card."));
+    } finally {
+      setCreatingShare(false);
+    }
+  }
+
+  async function handleRevokeShare() {
+    if (!token || !revokeShareTarget) return;
+    setError("");
+    try {
+      const updated = await apiJson<EmergencyShare>(
+        `/family-care/emergency-shares/${encodeURIComponent(revokeShareTarget.token)}/revoke/`,
+        { method: "POST", token }
+      );
+      setEmergencyShares((prev) =>
+        prev.map((s) => (s.token === updated.token ? updated : s))
+      );
+      setRevokeShareTarget(null);
+      flashNotice("Emergency link revoked.");
+    } catch (err) {
+      setError(extractApiError(err, "Could not revoke emergency card."));
+    }
+  }
+
+  if (!isReady || loading) {
+    return (
+      <div className="mx-auto max-w-5xl px-6 py-12">
+        <LoadingState title="Loading Family & Care Sharing..." />
+      </div>
+    );
+  }
+
+  if (!token || !user) {
+    return (
+      <div className="mx-auto max-w-5xl px-6 py-12">
+        <UnauthorizedState />
+      </div>
+    );
+  }
+
+  const activeShares = emergencyShares.filter((s) => s.is_active && !s.is_expired);
+  const pastShares = emergencyShares.filter((s) => !s.is_active || s.is_expired);
+
+  const summarySpeakText = activeSummary
+    ? [
+        activeSummary.summary_payload.narrative?.executive_brief ?? "",
+        ...(activeSummary.summary_payload.narrative?.priority_findings ?? []),
+        activeSummary.summary_payload.narrative?.active_medication_review ?? "",
+        activeSummary.summary_payload.narrative?.daily_progress_note ?? "",
+        activeSummary.questions_for_doctor.length
+          ? `Questions for your doctor: ${activeSummary.questions_for_doctor.join(". ")}`
+          : ""
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : "";
+
+  const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
+    { key: "circle", label: "Care Circle", count: circles.reduce((n, c) => n + c.memberships.filter((m) => m.status !== "revoked").length, 0) },
+    { key: "shared", label: "Shared With Me", count: sharedList.length },
+    { key: "summary", label: "Doctor Summary", count: summaries.length },
+    { key: "emergency", label: "Emergency Card", count: activeShares.length }
+  ];
+
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
+      {/* Header */}
+      <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wider text-claro-mint">
+            Connected Care
+          </p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
+            Family & Care Sharing
+          </h1>
+          <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-600">
+            Keep trusted family members or doctors in the loop with granular privacy controls, AI pre-visit briefs, and a scannable emergency card.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"
+            type="button"
+            onClick={() => setCircleModalOpen(true)}
+          >
+            <Plus className="h-4 w-4" aria-hidden />
+            New Circle
+          </button>
+          {activeCircle ? (
+            <button
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
+              type="button"
+              onClick={() => setInviteModalOpen(true)}
+            >
+              <UserPlus className="h-4 w-4" aria-hidden />
+              Invite Loved One
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {/* Alerts */}
+      {error ? <InlineValidation>{error}</InlineValidation> : null}
+      {notice ? <SuccessLine>{notice}</SuccessLine> : null}
+
+      {/* Incoming Invite Banner (from URL ?invite=... or email discovery) */}
+      {urlInvitePreview ? (
+        <section className="rounded-3xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-claro-blue text-white">
+                <Mail className="h-5 w-5" aria-hidden />
+              </span>
+              <div>
+                <p className="text-sm font-semibold text-slate-900">
+                  {urlInvitePreview.invited_by_name} invited you to &ldquo;{urlInvitePreview.circle_name}&rdquo;
+                </p>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Role: <strong>{ROLE_LABELS[urlInvitePreview.role]}</strong> · Access to:{" "}
+                  {urlInvitePreview.allowed_permissions.map((p) => p.replaceAll("_", " ")).join(", ") || "Emergency info"}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 gap-2">
+              <button
+                className="min-h-10 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                type="button"
+                disabled={inviteActionLoading === urlInvitePreview.token}
+                onClick={() => void handleDeclineInvite(urlInvitePreview.token)}
+              >
+                Decline
+              </button>
+              <button
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-4 text-sm font-semibold text-white hover:bg-blue-700"
+                type="button"
+                disabled={inviteActionLoading === urlInvitePreview.token}
+                onClick={() => void handleAcceptInvite(urlInvitePreview.token)}
+              >
+                {inviteActionLoading === urlInvitePreview.token ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Check className="h-4 w-4" aria-hidden />
+                )}
+                Accept Invite
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {pendingInvites
+        .filter((inv) => inv.token !== urlInvitePreview?.token)
+        .map((inv) => (
+          <section
+            className="rounded-3xl border border-emerald-200 bg-emerald-50/60 p-5 shadow-sm"
+            key={inv.token}
+          >
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3">
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-emerald-600 text-white">
+                  <Mail className="h-5 w-5" aria-hidden />
+                </span>
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">
+                    Pending invite from {inv.invited_by_name}
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    Circle: <strong>{inv.circle_name}</strong> · Role:{" "}
+                    <strong>{ROLE_LABELS[inv.membership.role]}</strong> · Expires{" "}
+                    {formatLocalDate(inv.expires_at)}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 gap-2">
+                <button
+                  className="min-h-10 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                  type="button"
+                  disabled={inviteActionLoading === inv.token}
+                  onClick={() => void handleDeclineInvite(inv.token)}
+                >
+                  Decline
+                </button>
+                <button
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-sm font-semibold text-white hover:bg-emerald-700"
+                  type="button"
+                  disabled={inviteActionLoading === inv.token}
+                  onClick={() => void handleAcceptInvite(inv.token)}
+                >
+                  {inviteActionLoading === inv.token ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                  ) : (
+                    <Check className="h-4 w-4" aria-hidden />
+                  )}
+                  Accept
+                </button>
+              </div>
+            </div>
+          </section>
+        ))}
+
+      {/* Calm underline tabs */}
+      <nav
+        className="flex gap-6 overflow-x-auto border-b border-slate-200"
+        role="tablist"
+        aria-label="Family care sections"
+      >
+        {tabs.map((item) => {
+          const isActive = tab === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setTab(item.key)}
+              className={cn(
+                "relative flex shrink-0 items-center gap-2 whitespace-nowrap pb-3 text-sm font-semibold transition",
+                isActive ? "text-claro-blue" : "text-slate-500 hover:text-slate-800"
+              )}
+            >
+              <span>{item.label}</span>
+              {typeof item.count === "number" && item.count > 0 ? (
+                <span
+                  className={cn(
+                    "rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                    isActive ? "bg-blue-50 text-claro-blue" : "bg-slate-100 text-slate-600"
+                  )}
+                >
+                  {item.count}
+                </span>
+              ) : null}
+              {isActive ? (
+                <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-claro-blue" />
+              ) : null}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* TAB 1: CARE CIRCLE */}
+      {tab === "circle" ? (
+        <div className="space-y-6">
+          {!circles.length ? (
+            <div className="rounded-3xl border border-slate-200/80 bg-white p-10 text-center shadow-sm">
+              <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-blue-50 text-claro-blue">
+                <Users className="h-7 w-7" aria-hidden />
+              </div>
+              <h2 className="mt-4 text-lg font-semibold text-slate-900">
+                Create your first Care Circle
+              </h2>
+              <p className="mx-auto mt-1.5 max-w-md text-sm leading-6 text-slate-600">
+                Invite a parent, partner, caregiver, or doctor and choose exactly which health areas they can view. You can revoke access anytime.
+              </p>
+              <button
+                className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700"
+                type="button"
+                onClick={() => setCircleModalOpen(true)}
+              >
+                <Plus className="h-4 w-4" aria-hidden />
+                Create Care Circle
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* Circle Switcher */}
+              {circles.length > 1 ? (
+                <div className="flex flex-wrap gap-2">
+                  {circles.map((circle) => (
+                    <button
+                      key={circle.id}
+                      type="button"
+                      onClick={() => setSelectedCircleId(circle.id)}
+                      className={cn(
+                        "rounded-full border px-4 py-1.5 text-sm font-semibold transition",
+                        activeCircle?.id === circle.id
+                          ? "border-claro-blue bg-blue-50 text-claro-blue"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      )}
+                    >
+                      {circle.name}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {activeCircle ? (
+                <div className="space-y-4">
+                  <div className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <h2 className="text-lg font-semibold text-slate-900">{activeCircle.name}</h2>
+                      <p className="mt-0.5 text-sm text-slate-500">
+                        {activeCircle.description || "Private circle controlled solely by you."}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs text-slate-500">
+                      <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden />
+                      <span>
+                        {activeCircle.memberships.filter((m) => m.status === "active").length} active ·{" "}
+                        {activeCircle.memberships.filter((m) => m.status === "invited").length} pending
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Member Cards */}
+                  <div className="space-y-3">
+                    {activeCircle.memberships.map((member) => {
+                      const isOwner = member.role === "owner";
+                      const isRevoked = member.status === "revoked";
+                      const isExpanded = expandedMemberId === member.id;
+                      const allowedMap = new Map(
+                        member.permission_grants.map((g) => [g.permission, g.is_allowed])
+                      );
+                      const allowedCount = PERMISSION_META.filter((p) =>
+                        allowedMap.get(p.key)
+                      ).length;
+                      const fullInviteUrl = member.invite_path
+                        ? `${origin}${member.invite_path}`
+                        : "";
+
+                      return (
+                        <article
+                          key={member.id}
+                          className={cn(
+                            "rounded-3xl border bg-white p-5 shadow-sm transition",
+                            isRevoked
+                              ? "border-slate-200/60 opacity-65"
+                              : "border-slate-200/80"
+                          )}
+                        >
+                          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                            <div className="flex items-center gap-3.5">
+                              <div
+                                className={cn(
+                                  "grid h-11 w-11 shrink-0 place-items-center rounded-2xl text-sm font-bold",
+                                  isOwner
+                                    ? "bg-claro-blue text-white"
+                                    : isRevoked
+                                      ? "bg-slate-100 text-slate-400"
+                                      : "bg-emerald-50 text-emerald-700"
+                                )}
+                              >
+                                {initials(member.display_name)}
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="text-sm font-semibold text-slate-900">
+                                    {member.display_name}
+                                  </h3>
+                                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                    {ROLE_LABELS[member.role]}
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      "rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize ring-1",
+                                      statusPillClasses(member.status)
+                                    )}
+                                  >
+                                    {member.status}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-xs text-slate-500">
+                                  {member.email || "No email provided"} ·{" "}
+                                  {isOwner
+                                    ? "Full control"
+                                    : `${allowedCount} of ${PERMISSION_META.length} areas allowed`}
+                                </p>
+                              </div>
+                            </div>
+
+                            {!isOwner && !isRevoked ? (
+                              <div className="flex flex-wrap items-center gap-2">
+                                {member.status === "invited" && fullInviteUrl ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void copyText(
+                                        `inv-${member.id}`,
+                                        fullInviteUrl,
+                                        "Invite link"
+                                      )
+                                    }
+                                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+                                  >
+                                    {copiedId === `inv-${member.id}` ? (
+                                      <Check className="h-3.5 w-3.5" aria-hidden />
+                                    ) : (
+                                      <Copy className="h-3.5 w-3.5" aria-hidden />
+                                    )}
+                                    Copy Invite Link
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedMemberId(isExpanded ? null : member.id)
+                                  }
+                                  className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                                >
+                                  <Lock className="h-3.5 w-3.5" aria-hidden />
+                                  Permissions
+                                  {isExpanded ? (
+                                    <ChevronUp className="h-3.5 w-3.5" aria-hidden />
+                                  ) : (
+                                    <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRevokeMemberTarget(member)}
+                                  className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-rose-200 bg-white px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                                  Remove
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+
+                          {/* Expandable Live Permission Switches */}
+                          {isExpanded && !isOwner && !isRevoked ? (
+                            <div className="mt-4 grid gap-2.5 border-t border-slate-100 pt-4 sm:grid-cols-2">
+                              {PERMISSION_META.map((perm) => {
+                                const enabled = Boolean(allowedMap.get(perm.key));
+                                const busy = togglingKey === `${member.id}:${perm.key}`;
+                                return (
+                                  <button
+                                    key={perm.key}
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void handleTogglePermission(
+                                        activeCircle.id,
+                                        member,
+                                        perm.key,
+                                        !enabled
+                                      )
+                                    }
+                                    className={cn(
+                                      "flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition",
+                                      enabled
+                                        ? "border-emerald-200 bg-emerald-50/40"
+                                        : "border-slate-200/80 bg-slate-50/50 hover:bg-slate-50"
+                                    )}
+                                  >
+                                    <div>
+                                      <p className="text-xs font-semibold text-slate-900">
+                                        {perm.label}
+                                      </p>
+                                      <p className="text-[11px] text-slate-500">
+                                        {perm.description}
+                                      </p>
+                                    </div>
+                                    <span
+                                      className={cn(
+                                        "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition",
+                                        enabled ? "bg-emerald-600" : "bg-slate-300"
+                                      )}
+                                      aria-hidden
+                                    >
+                                      <span
+                                        className={cn(
+                                          "inline-block h-4 w-4 transform rounded-full bg-white shadow transition",
+                                          enabled ? "translate-x-6" : "translate-x-1"
+                                        )}
+                                      />
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </article>
+                      );
+                    })}
+                  </div>
+
+                  {/* Collapsible Audit Log */}
+                  <div className="rounded-3xl border border-slate-200/80 bg-white shadow-sm">
+                    <button
+                      type="button"
+                      onClick={() => setAuditOpen((prev) => !prev)}
+                      className="flex w-full items-center justify-between px-5 py-4 text-left"
+                    >
+                      <span className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                        <History className="h-4 w-4 text-slate-500" aria-hidden />
+                        Access & Activity Log
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                          {auditEvents.length}
+                        </span>
+                      </span>
+                      {auditOpen ? (
+                        <ChevronUp className="h-4 w-4 text-slate-400" aria-hidden />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-slate-400" aria-hidden />
+                      )}
+                    </button>
+                    {auditOpen ? (
+                      <div className="border-t border-slate-100 px-5 py-4">
+                        {auditEvents.length ? (
+                          <ul className="divide-y divide-slate-100">
+                            {auditEvents.slice(0, 15).map((ev) => (
+                              <li
+                                key={ev.id}
+                                className="flex flex-col gap-0.5 py-2.5 text-sm first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                              >
+                                <span className="text-slate-700">{ev.summary || ev.action}</span>
+                                <span className="text-xs text-slate-400">
+                                  {formatDateTime(ev.created_at)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="text-sm text-slate-500">No access activity yet.</p>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {/* TAB 2: SHARED WITH ME */}
+      {tab === "shared" ? (
+        <div className="space-y-5">
+          {selectedSharedId && (sharedLoading || sharedOverview) ? (
+            <div className="space-y-5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedSharedId(null);
+                  setSharedOverview(null);
+                }}
+                className="inline-flex items-center gap-1.5 text-sm font-semibold text-claro-blue hover:underline"
+              >
+                <ArrowLeft className="h-4 w-4" aria-hidden />
+                All loved ones
+              </button>
+
+              {sharedLoading ? (
+                <LoadingState title="Loading shared health status..." />
+              ) : sharedOverview ? (
+                <div className="space-y-5">
+                  <div className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-center gap-3.5">
+                      <div className="grid h-12 w-12 place-items-center rounded-2xl bg-emerald-50 text-base font-bold text-emerald-700">
+                        {initials(sharedOverview.owner_name)}
+                      </div>
+                      <div>
+                        <h2 className="text-xl font-semibold text-slate-900">
+                          {sharedOverview.owner_name}
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          {sharedOverview.circle_name} · Your role:{" "}
+                          {ROLE_LABELS[sharedOverview.role]}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {sharedOverview.allowed_permissions.map((perm) => (
+                        <span
+                          key={perm}
+                          className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold capitalize text-emerald-700"
+                        >
+                          {perm.replaceAll("_", " ")}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Profile & Allergies */}
+                  {sharedOverview.profile ? (
+                    <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                      <div className="flex items-center gap-2 text-slate-900">
+                        <UserCheck className="h-5 w-5 text-claro-blue" aria-hidden />
+                        <h3 className="text-base font-semibold">Profile & Allergies</h3>
+                      </div>
+                      <div className="mt-4 flex flex-wrap gap-3 text-sm text-slate-700">
+                        {sharedOverview.profile.identity.blood_group ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-3 py-1 font-semibold text-rose-700">
+                            <Droplets className="h-3.5 w-3.5" aria-hidden />
+                            Blood: {sharedOverview.profile.identity.blood_group}
+                          </span>
+                        ) : null}
+                        {sharedOverview.profile.identity.age ? (
+                          <span className="rounded-full bg-slate-100 px-3 py-1">
+                            {sharedOverview.profile.identity.age} yrs
+                          </span>
+                        ) : null}
+                        {sharedOverview.profile.identity.location ? (
+                          <span className="rounded-full bg-slate-100 px-3 py-1">
+                            {sharedOverview.profile.identity.location}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {sharedOverview.profile.allergies.length ? (
+                        <div className="mt-4">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-rose-700">
+                            Allergies
+                          </p>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {sharedOverview.profile.allergies.map((a, idx) => (
+                              <span
+                                key={`${a.name}-${idx}`}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800 ring-1 ring-rose-200"
+                              >
+                                <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
+                                {a.name}
+                                {a.severity ? ` (${a.severity})` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {sharedOverview.profile.known_conditions.length ? (
+                        <div className="mt-4">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                            Known conditions
+                          </p>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {sharedOverview.profile.known_conditions.map((c, idx) => (
+                              <span
+                                key={`${c.name}-${idx}`}
+                                className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700"
+                              >
+                                {c.name}
+                                {c.status ? ` · ${c.status}` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {sharedOverview.profile.emergency_contacts.length ? (
+                        <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                          {sharedOverview.profile.emergency_contacts.map((c, idx) => (
+                            <div
+                              key={`${c.name}-${idx}`}
+                              className="flex items-center justify-between rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-2.5"
+                            >
+                              <div>
+                                <p className="text-xs font-semibold text-slate-900">{c.name}</p>
+                                <p className="text-[11px] text-slate-500">
+                                  {[c.relation, c.phone].filter(Boolean).join(" · ")}
+                                </p>
+                              </div>
+                              {c.phone ? (
+                                <a
+                                  href={`tel:${c.phone}`}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-600 text-white hover:bg-emerald-700"
+                                  aria-label={`Call ${c.name}`}
+                                >
+                                  <Phone className="h-3.5 w-3.5" aria-hidden />
+                                </a>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+
+                  {/* Medicines */}
+                  {sharedOverview.medications ? (
+                    <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                      <div className="flex items-center gap-2 text-slate-900">
+                        <Pill className="h-5 w-5 text-claro-blue" aria-hidden />
+                        <h3 className="text-base font-semibold">Medicines</h3>
+                      </div>
+
+                      {sharedOverview.medications.warnings.length ? (
+                        <div className="mt-3 space-y-2">
+                          {sharedOverview.medications.warnings.map((w, idx) => (
+                            <div
+                              key={`${w.title}-${idx}`}
+                              className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
+                            >
+                              <strong className="uppercase">{w.severity}:</strong> {w.title} —{" "}
+                              {w.message}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      <div className="mt-4 grid gap-4 md:grid-cols-2">
+                        <div>
+                          <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
+                            Active today ({sharedOverview.medications.active.length})
+                          </p>
+                          <div className="mt-2 space-y-2">
+                            {sharedOverview.medications.active.length ? (
+                              sharedOverview.medications.active.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className="rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-2.5"
+                                >
+                                  <p className="text-sm font-semibold text-slate-900">
+                                    {m.brand_name}{" "}
+                                    <span className="font-normal text-slate-500">{m.strength}</span>
+                                  </p>
+                                  <p className="text-xs text-slate-600">
+                                    {[m.dosage, m.frequency, m.timing].filter(Boolean).join(" · ") ||
+                                      m.purpose}
+                                  </p>
+                                </div>
+                              ))
+                            ) : (
+                              <p className="text-xs text-slate-500">No active medicines.</p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                            Past / Stopped / Expired ({sharedOverview.medications.past.length})
+                          </p>
+                          <div className="mt-2 space-y-2">
+                            {sharedOverview.medications.past.length ? (
+                              sharedOverview.medications.past.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className="rounded-2xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 opacity-80"
+                                >
+                                  <p className="text-sm font-medium text-slate-700">
+                                    {m.brand_name}{" "}
+                                    <span className="text-xs text-slate-400">
+                                      ({m.user_status.replaceAll("_", " ")})
+                                    </span>
+                                  </p>
+                                  {m.user_reason ? (
+                                    <p className="text-xs text-slate-500">{m.user_reason}</p>
+                                  ) : null}
+                                </div>
+                              ))
+                            ) : (
+                              <p className="text-xs text-slate-500">No past medicines recorded.</p>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {/* Lab Reports */}
+                  {sharedOverview.reports ? (
+                    <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                      <div className="flex items-center gap-2 text-slate-900">
+                        <FileHeart className="h-5 w-5 text-claro-mint" aria-hidden />
+                        <h3 className="text-base font-semibold">Lab Reports</h3>
+                      </div>
+                      <div className="mt-3 space-y-2.5">
+                        {sharedOverview.reports.active.length ? (
+                          sharedOverview.reports.active.map((r) => (
+                            <div
+                              key={r.id}
+                              className="rounded-2xl border border-slate-100 bg-slate-50 p-4"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-sm font-semibold text-slate-900">
+                                  {r.document_title}
+                                </p>
+                                <span
+                                  className={cn(
+                                    "rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1",
+                                    statusPillClasses(r.health_status)
+                                  )}
+                                >
+                                  {r.health_score !== null ? `${r.health_score}/100 · ` : ""}
+                                  {r.health_status.replaceAll("_", " ")}
+                                </span>
+                              </div>
+                              {r.overall_summary ? (
+                                <p className="mt-1.5 text-xs leading-5 text-slate-600">
+                                  {r.overall_summary}
+                                </p>
+                              ) : null}
+                            </div>
+                          ))
+                        ) : (
+                          <p className="text-sm text-slate-500">No current lab reports shared.</p>
+                        )}
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {/* Trends */}
+                  {sharedOverview.trends && sharedOverview.trends.length ? (
+                    <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                      <div className="flex items-center gap-2 text-slate-900">
+                        <TrendingUp className="h-5 w-5 text-claro-blue" aria-hidden />
+                        <h3 className="text-base font-semibold">Health Trends</h3>
+                      </div>
+                      <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {sharedOverview.trends.map((t, idx) => (
+                          <div
+                            key={`${t.biomarker}-${idx}`}
+                            className="rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-3"
+                          >
+                            <p className="text-xs font-semibold text-slate-900">{t.biomarker}</p>
+                            <p className="mt-1 text-lg font-bold text-slate-900">
+                              {t.latest_value}{" "}
+                              <span className="text-xs font-normal text-slate-500">{t.unit}</span>
+                            </p>
+                            <span
+                              className={cn(
+                                "mt-1 inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize ring-1",
+                                statusPillClasses(t.label)
+                              )}
+                            >
+                              {t.label.replaceAll("_", " ")}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {/* Weekly Daily Progress & Symptoms */}
+                  {(sharedOverview.weekly_progress || sharedOverview.symptoms) ? (
+                    <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+                      <div className="flex items-center gap-2 text-slate-900">
+                        <Activity className="h-5 w-5 text-emerald-600" aria-hidden />
+                        <h3 className="text-base font-semibold">Daily Progress & Symptoms</h3>
+                      </div>
+
+                      {sharedOverview.weekly_progress ? (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {sharedOverview.weekly_progress.improved.map((item) => (
+                            <span
+                              key={`imp-${item.metric}`}
+                              className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700"
+                            >
+                              Improved: {item.metric} ({item.current}
+                              {item.unit})
+                            </span>
+                          ))}
+                          {sharedOverview.weekly_progress.needs_attention.map((item) => (
+                            <span
+                              key={`att-${item.metric}`}
+                              className="rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800"
+                            >
+                              Watch: {item.metric} ({item.current}
+                              {item.unit})
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {sharedOverview.symptoms && sharedOverview.symptoms.length ? (
+                        <div className="mt-4 space-y-2">
+                          {sharedOverview.symptoms.slice(0, 5).map((s) => (
+                            <div
+                              key={s.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-2.5 text-sm"
+                            >
+                              <div>
+                                <p className="font-semibold text-slate-900">
+                                  {s.symptom}{" "}
+                                  <span className="text-xs font-normal text-slate-500">
+                                    · {s.ended_at ? "Resolved" : "Ongoing"}
+                                  </span>
+                                </p>
+                                <p className="text-xs text-slate-500">
+                                  {formatLocalDate(s.started_at)}
+                                  {s.pain_level !== null ? ` · Pain ${s.pain_level}/10` : ""}
+                                </p>
+                              </div>
+                              <span
+                                className={cn(
+                                  "rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ring-1",
+                                  statusPillClasses(s.severity)
+                                )}
+                              >
+                                {s.severity}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+
+                  {/* Shared Doctor Summary */}
+                  {sharedOverview.doctor_summary ? (
+                    <section className="rounded-3xl border border-blue-200/80 bg-blue-50/40 p-6 shadow-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-slate-900">
+                          <Stethoscope className="h-5 w-5 text-claro-blue" aria-hidden />
+                          <h3 className="text-base font-semibold">
+                            {sharedOverview.doctor_summary.title}
+                          </h3>
+                        </div>
+                        {sharedOverview.doctor_summary.narrative?.executive_brief ? (
+                          <ReadAloudButton
+                            text={sharedOverview.doctor_summary.narrative.executive_brief}
+                          />
+                        ) : null}
+                      </div>
+                      {sharedOverview.doctor_summary.narrative?.executive_brief ? (
+                        <p className="mt-3 text-sm leading-6 text-slate-700">
+                          {sharedOverview.doctor_summary.narrative.executive_brief}
+                        </p>
+                      ) : null}
+                      {sharedOverview.doctor_summary.questions_for_doctor.length ? (
+                        <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-700">
+                          {sharedOverview.doctor_summary.questions_for_doctor.map((q) => (
+                            <li key={q}>{q}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </section>
+                  ) : null}
+
+                  {/* Transparency note on hidden sections */}
+                  {PERMISSION_META.some(
+                    (p) => !sharedOverview.allowed_permissions.includes(p.key)
+                  ) ? (
+                    <p className="flex items-center gap-1.5 text-xs text-slate-500">
+                      <Lock className="h-3.5 w-3.5" aria-hidden />
+                      Hidden by {sharedOverview.owner_name}:{" "}
+                      {PERMISSION_META.filter(
+                        (p) => !sharedOverview.allowed_permissions.includes(p.key)
+                      )
+                        .map((p) => p.label)
+                        .join(", ")}
+                      .
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : sharedList.length ? (
+            <div className="grid gap-4 sm:grid-cols-2">
+              {sharedList.map((person) => (
+                <button
+                  key={person.membership_id}
+                  type="button"
+                  onClick={() => void openSharedPerson(person.membership_id)}
+                  className="flex flex-col rounded-3xl border border-slate-200/80 bg-white p-6 text-left shadow-sm transition hover:border-claro-blue/50 hover:shadow-md"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="grid h-12 w-12 place-items-center rounded-2xl bg-emerald-50 text-base font-bold text-emerald-700">
+                        {initials(person.owner_name)}
+                      </div>
+                      <div>
+                        <h3 className="text-base font-semibold text-slate-900">
+                          {person.owner_name}
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          {person.circle_name} · {ROLE_LABELS[person.role]}
+                        </p>
+                      </div>
+                    </div>
+                    {person.latest_health_score !== null ? (
+                      <div className="rounded-2xl bg-blue-50 px-3 py-1.5 text-center">
+                        <p className="text-[10px] font-semibold uppercase text-claro-blue">Score</p>
+                        <p className="text-lg font-bold leading-tight text-claro-blue">
+                          {person.latest_health_score}
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {person.blood_group ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700">
+                        <Droplets className="h-3 w-3" aria-hidden />
+                        {person.blood_group}
+                      </span>
+                    ) : null}
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                      {person.allowed_permissions.length} areas shared
+                    </span>
+                    {person.urgent_alert_count > 0 ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-semibold text-rose-800">
+                        <AlertTriangle className="h-3 w-3" aria-hidden />
+                        {person.urgent_alert_count} alert{person.urgent_alert_count > 1 ? "s" : ""}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <p className="mt-4 text-xs font-semibold text-claro-blue">
+                    View shared health overview →
+                  </p>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <EmptyState
+              title="No shared profiles yet"
+              message="When a family member or loved one invites you to their Care Circle and you accept, their live permission-controlled health overview will appear here."
+            />
+          )}
+        </div>
+      ) : null}
+
+      {/* TAB 3: DOCTOR SUMMARY */}
+      {tab === "summary" ? (
+        <div className="space-y-5">
+          <div className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900">AI Pre-Visit Doctor Summary</h2>
+              <p className="mt-0.5 text-sm text-slate-500">
+                Combines your current lab reports, active vs past medicines, allergies, and weekly daily progress.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {activeSummary ? (
+                <>
+                  <ReadAloudButton text={summarySpeakText} />
+                  <CopyQuestionsButton
+                    questions={activeSummary.questions_for_doctor}
+                    label="Copy Questions"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
+                  >
+                    <Printer className="h-3.5 w-3.5" aria-hidden />
+                    Print
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                disabled={generatingSummary}
+                onClick={() => void handleGenerateSummary()}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-4 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              >
+                {generatingSummary ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Sparkles className="h-4 w-4" aria-hidden />
+                )}
+                {generatingSummary ? "Generating..." : "Generate AI Summary"}
+              </button>
+            </div>
+          </div>
+
+          {summaries.length > 1 ? (
+            <div className="flex flex-wrap gap-2">
+              {summaries.slice(0, 6).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setSelectedSummaryId(s.id)}
+                  className={cn(
+                    "rounded-full border px-3 py-1 text-xs font-semibold transition",
+                    activeSummary?.id === s.id
+                      ? "border-claro-blue bg-blue-50 text-claro-blue"
+                      : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                  )}
+                >
+                  {formatLocalDate(s.generated_at)}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {activeSummary ? (
+            <article className="space-y-5 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8">
+              <div className="flex flex-col gap-2 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h3 className="text-xl font-semibold text-slate-900">{activeSummary.title}</h3>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Generated {formatDateTime(activeSummary.generated_at)} · Educational brief, not a diagnosis
+                  </p>
+                </div>
+                {activeSummary.summary_payload.patient_identity?.blood_group ? (
+                  <span className="inline-flex w-fit items-center gap-1 rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700">
+                    <Droplets className="h-3.5 w-3.5" aria-hidden />
+                    Blood {activeSummary.summary_payload.patient_identity.blood_group}
+                  </span>
+                ) : null}
+              </div>
+
+              {/* Executive Brief */}
+              {activeSummary.summary_payload.narrative?.executive_brief ? (
+                <div className="rounded-2xl bg-blue-50/60 p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-claro-blue">
+                    Executive Brief
+                  </p>
+                  <p className="mt-1.5 text-sm leading-6 text-slate-800">
+                    {activeSummary.summary_payload.narrative.executive_brief}
+                  </p>
+                </div>
+              ) : null}
+
+              {/* Mismatch & Allergy Banners */}
+              {(activeSummary.summary_payload.allergies?.length ||
+                activeSummary.summary_payload.mismatch_flags?.length) ? (
+                <div className="space-y-2">
+                  {activeSummary.summary_payload.allergies?.length ? (
+                    <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-xs text-rose-900">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" aria-hidden />
+                      <strong className="uppercase">Allergies:</strong>
+                      {activeSummary.summary_payload.allergies.map((a, idx) => (
+                        <span key={`${a.name}-${idx}`} className="font-semibold">
+                          {a.name}
+                          {a.severity ? ` (${a.severity})` : ""}
+                          {idx < (activeSummary.summary_payload.allergies?.length ?? 0) - 1 ? "," : ""}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {activeSummary.summary_payload.mismatch_flags?.map((flag) => (
+                    <div
+                      key={flag}
+                      className="flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs font-medium text-amber-900"
+                    >
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden />
+                      {humanizeFlag(flag)}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {/* Priority Findings */}
+              {activeSummary.summary_payload.narrative?.priority_findings?.length ? (
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900">Priority Findings</h4>
+                  <ul className="mt-2 space-y-1.5 text-sm leading-6 text-slate-700">
+                    {activeSummary.summary_payload.narrative.priority_findings.map((finding, idx) => (
+                      <li key={`${idx}-${finding}`} className="flex items-start gap-2">
+                        <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-claro-blue" />
+                        <span>{finding}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {/* Active vs Past Medicines */}
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
+                    Active Medicines ({activeSummary.summary_payload.active_medicines?.length ?? 0})
+                  </p>
+                  {activeSummary.summary_payload.narrative?.active_medication_review ? (
+                    <p className="mt-1.5 text-xs leading-5 text-slate-600">
+                      {activeSummary.summary_payload.narrative.active_medication_review}
+                    </p>
+                  ) : null}
+                  <ul className="mt-2.5 space-y-1.5 text-sm text-slate-800">
+                    {(activeSummary.summary_payload.active_medicines ?? []).map((m, idx) => (
+                      <li key={`${m.brand_name}-${idx}`}>
+                        <strong>{m.brand_name}</strong>{" "}
+                        {m.strength ? <span className="text-slate-500">{m.strength}</span> : null}
+                        {m.frequency ? <span className="text-xs text-slate-500"> · {m.frequency}</span> : null}
+                      </li>
+                    ))}
+                    {!(activeSummary.summary_payload.active_medicines ?? []).length ? (
+                      <li className="text-xs text-slate-500">None currently active.</li>
+                    ) : null}
+                  </ul>
+                </div>
+
+                <div className="rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Daily Progress & Context
+                  </p>
+                  <p className="mt-1.5 text-sm leading-6 text-slate-700">
+                    {activeSummary.summary_payload.narrative?.daily_progress_note ||
+                      "No recent daily-health trends recorded yet."}
+                  </p>
+                  {(activeSummary.summary_payload.past_medicines ?? []).length ? (
+                    <div className="mt-3 border-t border-slate-200/70 pt-2.5">
+                      <p className="text-[11px] font-semibold uppercase text-slate-400">
+                        Past / Stopped / Expired
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {activeSummary.summary_payload.past_medicines
+                          ?.map((m) => `${m.brand_name} (${(m.user_status ?? "past").replaceAll("_", " ")})`)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Questions for Doctor */}
+              <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-5">
+                <h4 className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
+                  <Stethoscope className="h-4 w-4 text-emerald-700" aria-hidden />
+                  Questions to Ask Your Doctor
+                </h4>
+                <ol className="mt-3 space-y-2 text-sm text-slate-800">
+                  {activeSummary.questions_for_doctor.map((question, idx) => (
+                    <li key={`${idx}-${question}`} className="flex gap-2.5">
+                      <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-emerald-600 text-[11px] font-bold text-white">
+                        {idx + 1}
+                      </span>
+                      <span className="leading-6">{question}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </article>
+          ) : (
+            <div className="rounded-3xl border border-slate-200/80 bg-white p-10 text-center shadow-sm">
+              <Stethoscope className="mx-auto h-10 w-10 text-claro-blue" aria-hidden />
+              <h3 className="mt-3 text-lg font-semibold text-slate-900">
+                Ready for your next appointment
+              </h3>
+              <p className="mx-auto mt-1.5 max-w-md text-sm leading-6 text-slate-600">
+                Generate a single, printable summary that highlights your active reports, allergies, current vs past medicines, and smart questions to ask your doctor.
+              </p>
+              <button
+                type="button"
+                disabled={generatingSummary}
+                onClick={() => void handleGenerateSummary()}
+                className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700"
+              >
+                <Sparkles className="h-4 w-4" aria-hidden />
+                Generate AI Summary
+              </button>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* TAB 4: EMERGENCY CARD */}
+      {tab === "emergency" ? (
+        <div className="space-y-6">
+          {/* Live Preview BEFORE generating */}
+          {emergencyPreview ? (
+            <section className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-rose-600">
+                    Live Emergency Preview
+                  </p>
+                  <h2 className="mt-0.5 text-lg font-semibold text-slate-900">
+                    What first responders will see when scanning your QR code
+                  </h2>
+                </div>
+                <Link
+                  href="/profile"
+                  className="text-xs font-semibold text-claro-blue hover:underline"
+                >
+                  Edit emergency info in Profile →
+                </Link>
+              </div>
+
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-2xl border border-rose-100 bg-rose-50/60 p-3.5">
+                  <p className="text-[11px] font-semibold uppercase text-rose-600">Blood Group</p>
+                  <p className="mt-1 text-xl font-bold text-rose-900">
+                    {emergencyPreview.blood_group || "Not set"}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-100 bg-slate-50 p-3.5">
+                  <p className="text-[11px] font-semibold uppercase text-slate-500">Allergies</p>
+                  <p className="mt-1 text-sm font-semibold text-slate-900">
+                    {emergencyPreview.allergies?.length
+                      ? emergencyPreview.allergies.map((a) => a.name).join(", ")
+                      : "None listed"}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-100 bg-slate-50 p-3.5">
+                  <p className="text-[11px] font-semibold uppercase text-slate-500">
+                    Active Medicines
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-slate-900">
+                    {emergencyPreview.current_medicines?.length
+                      ? `${emergencyPreview.current_medicines.length} active`
+                      : "None active"}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-100 bg-slate-50 p-3.5">
+                  <p className="text-[11px] font-semibold uppercase text-slate-500">
+                    Emergency Contacts
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-slate-900">
+                    {emergencyPreview.emergency_contacts?.length
+                      ? emergencyPreview.emergency_contacts.map((c) => c.name).join(", ")
+                      : "None added"}
+                  </p>
+                </div>
+              </div>
+
+              {/* Generator bar */}
+              <div className="mt-5 flex flex-col gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:items-end">
+                <div className="flex-1">
+                  <label className="block text-xs font-semibold text-slate-600">Card Label</label>
+                  <input
+                    className="mt-1.5 min-h-10 w-full rounded-xl border border-slate-200 px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
+                    value={shareLabel}
+                    onChange={(e) => setShareLabel(e.target.value)}
+                    placeholder="e.g., Travel Wallet Card"
+                  />
+                </div>
+                <div>
+                  <span className="block text-xs font-semibold text-slate-600">Expires After</span>
+                  <div className="mt-1.5 flex gap-1.5">
+                    {DURATION_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.hours}
+                        type="button"
+                        onClick={() => setShareHours(opt.hours)}
+                        className={cn(
+                          "min-h-10 rounded-xl border px-3 text-xs font-semibold transition",
+                          shareHours === opt.hours
+                            ? "border-rose-600 bg-rose-600 text-white"
+                            : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={creatingShare}
+                  onClick={() => void handleCreateEmergencyShare()}
+                  className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 text-sm font-semibold text-white shadow-sm hover:bg-rose-700 disabled:opacity-60"
+                >
+                  {creatingShare ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                  ) : (
+                    <QrCode className="h-4 w-4" aria-hidden />
+                  )}
+                  Generate QR Card
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Active Scannable QR Cards */}
+          {activeShares.length ? (
+            <div className="space-y-4">
+              {activeShares.map((share) => {
+                const publicPath = share.qr_payload?.public_path || `/emergency/${share.token}`;
+                const fullPublicUrl = `${origin}${publicPath}`;
+                return (
+                  <article
+                    key={share.token}
+                    className="flex flex-col gap-5 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm sm:flex-row sm:items-center"
+                  >
+                    <div className="mx-auto shrink-0 sm:mx-0">
+                      <EmergencyQrCode url={fullPublicUrl} size={160} />
+                    </div>
+                    <div className="flex-1 space-y-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-lg font-semibold text-slate-900">{share.label}</h3>
+                        <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
+                          Active & Scannable
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3.5 w-3.5" aria-hidden />
+                          Expires {formatDateTime(share.expires_at)}
+                        </span>
+                        <span>
+                          {share.last_accessed_at
+                            ? `Last scanned ${formatDateTime(share.last_accessed_at)}`
+                            : "Not scanned yet"}
+                        </span>
+                      </div>
+                      <p className="break-all rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                        {fullPublicUrl}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void copyText(`em-${share.token}`, fullPublicUrl, "Emergency link")
+                          }
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          {copiedId === `em-${share.token}` ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" aria-hidden />
+                          )}
+                          Copy Link
+                        </button>
+                        <a
+                          href={publicPath}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-claro-blue hover:bg-blue-100"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden />
+                          Open Card
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => window.print()}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <Printer className="h-3.5 w-3.5" aria-hidden />
+                          Print
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRevokeShareTarget(share)}
+                          className="inline-flex min-h-9 items-center gap-1 rounded-xl border border-rose-200 bg-white px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden />
+                          Revoke
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="rounded-3xl border border-dashed border-slate-300 bg-white/70 p-8 text-center">
+              <QrCode className="mx-auto h-8 w-8 text-slate-400" aria-hidden />
+              <p className="mt-2 text-sm font-semibold text-slate-800">
+                No active emergency QR cards yet
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                Generate one above to get a real scannable QR code that works on any phone without signing in.
+              </p>
+            </div>
+          )}
+
+          {pastShares.length ? (
+            <details className="rounded-3xl border border-slate-200/80 bg-white px-5 py-4 shadow-sm">
+              <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Past / Revoked Emergency Cards ({pastShares.length})
+              </summary>
+              <ul className="mt-3 divide-y divide-slate-100">
+                {pastShares.map((s) => (
+                  <li
+                    key={s.token}
+                    className="flex items-center justify-between py-2 text-xs text-slate-500"
+                  >
+                    <span>{s.label}</span>
+                    <span>
+                      {!s.is_active ? "Revoked" : "Expired"} · {formatLocalDate(s.expires_at)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* MODALS */}
+      <Modal
+        title="Create a Care Circle"
+        open={circleModalOpen}
+        onClose={() => setCircleModalOpen(false)}
+      >
+        <form className="space-y-4" onSubmit={(e) => void handleCreateCircle(e)}>
+          <FormField label="Circle Name">
+            <input
+              className="min-h-11 w-full rounded-xl border border-slate-200 px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
+              placeholder="e.g., Family Care Circle"
+              value={circleName}
+              onChange={(e) => setCircleName(e.target.value)}
+              required
+            />
+          </FormField>
+          <FormField label="Short Description (optional)">
+            <textarea
+              className="min-h-20 w-full rounded-xl border border-slate-200 p-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
+              placeholder="People I trust with key health updates."
+              value={circleDesc}
+              onChange={(e) => setCircleDesc(e.target.value)}
+            />
+          </FormField>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCircleModalOpen(false)}
+              className="min-h-10 rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingCircle}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            >
+              {savingCircle ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
+              Create Circle
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        title={`Invite to ${activeCircle?.name ?? "Care Circle"}`}
+        open={inviteModalOpen}
+        onClose={() => setInviteModalOpen(false)}
+      >
+        <form className="space-y-4" onSubmit={(e) => void handleInviteMember(e)}>
+          <FormField label="Name">
+            <input
+              className="min-h-11 w-full rounded-xl border border-slate-200 px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
+              placeholder="e.g., Priya Sharma"
+              value={inviteName}
+              onChange={(e) => setInviteName(e.target.value)}
+              required
+            />
+          </FormField>
+          <FormField
+            label="Email"
+            hint="If they already use MedClaro with this email, the invite appears automatically inside their app."
+          >
+            <input
+              type="email"
+              className="min-h-11 w-full rounded-xl border border-slate-200 px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
+              placeholder="lovedone@example.com"
+              value={inviteEmail}
+              onChange={(e) => setInviteEmail(e.target.value)}
+            />
+          </FormField>
+          <FormField label="Role">
+            <select
+              className="min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-claro-blue focus:outline-none focus-visible:outline-none"
+              value={inviteRole}
+              onChange={(e) => setInviteRole(e.target.value as Exclude<RoleKey, "owner">)}
+            >
+              <option value="parent">Parent</option>
+              <option value="child">Child</option>
+              <option value="caregiver">Caregiver / Partner</option>
+              <option value="doctor">Doctor</option>
+              <option value="emergency_contact">Emergency Contact</option>
+            </select>
+          </FormField>
+          <div className="rounded-2xl bg-slate-50 p-3 text-xs text-slate-600">
+            <p className="font-semibold text-slate-700">Default access (toggleable anytime):</p>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {ROLE_DEFAULT_PREVIEW[inviteRole].map((perm) => (
+                <span
+                  key={perm}
+                  className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-medium capitalize text-slate-700 ring-1 ring-slate-200"
+                >
+                  {perm.replaceAll("_", " ")}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setInviteModalOpen(false)}
+              className="min-h-10 rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={sendingInvite}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            >
+              {sendingInvite ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
+              Create & Copy Invite Link
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(revokeMemberTarget)}
+        title="Remove member access?"
+        message={`Remove ${revokeMemberTarget?.display_name ?? "this member"} from your Care Circle? Their permissions will be turned off immediately.`}
+        confirmLabel="Remove Access"
+        onCancel={() => setRevokeMemberTarget(null)}
+        onConfirm={() => void handleRevokeMember()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(revokeShareTarget)}
+        title="Revoke emergency card?"
+        message={`Revoke "${revokeShareTarget?.label ?? "this emergency card"}"? Anyone scanning this QR code will immediately lose access.`}
+        confirmLabel="Revoke Card"
+        onCancel={() => setRevokeShareTarget(null)}
+        onConfirm={() => void handleRevokeShare()}
+      />
+    </div>
+  );
+}
+
+export default function FamilyPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="mx-auto max-w-5xl px-6 py-12">
+          <LoadingState title="Loading Family & Care Sharing..." />
+        </div>
+      }
+    >
+      <FamilyCareContent />
+    </Suspense>
+  );
 }

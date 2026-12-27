@@ -1,0 +1,78 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import QRCode from "qrcode";
+import { Loader2, QrCode } from "lucide-react";
+
+export function EmergencyQrCode({
+  url,
+  size = 176
+}: {
+  url: string;
+  size?: number;
+}) {
+  const [dataUrl, setDataUrl] = useState<string>("");
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setError(false);
+    if (!url) {
+      setDataUrl("");
+      return;
+    }
+
+    QRCode.toDataURL(url, {
+      width: size * 2,
+      margin: 2,
+      color: {
+        dark: "#0f172a",
+        light: "#ffffff"
+      },
+      errorCorrectionLevel: "M"
+    })
+      .then((generated) => {
+        if (active) setDataUrl(generated);
+      })
+      .catch(() => {
+        if (active) setError(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [url, size]);
+
+  if (error) {
+    return (
+      <div
+        className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 text-slate-400"
+        style={{ width: size, height: size }}
+      >
+        <QrCode className="h-8 w-8" aria-hidden />
+        <span className="mt-1 text-xs">QR unavailable</span>
+      </div>
+    );
+  }
+
+  if (!dataUrl) {
+    return (
+      <div
+        className="flex items-center justify-center rounded-2xl border border-slate-200 bg-slate-50"
+        style={{ width: size, height: size }}
+      >
+        <Loader2 className="h-6 w-6 animate-spin text-slate-400" aria-hidden />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={dataUrl}
+      alt="Scannable QR code for emergency medical card"
+      width={size}
+      height={size}
+      className="rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm"
+    />
+  );
+}

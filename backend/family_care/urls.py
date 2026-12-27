@@ -6,6 +6,12 @@ from .views import (
     EmergencyProfileShareViewSet,
     FamilyCircleViewSet,
     FamilyDashboardView,
+    InvitationAcceptView,
+    InvitationDeclineView,
+    InvitationPreviewView,
+    PendingInvitationsView,
+    SharedWithMeListView,
+    SharedWithMeOverviewView,
 )
 
 router = DefaultRouter()
@@ -15,5 +21,15 @@ router.register("emergency-shares", EmergencyProfileShareViewSet, basename="emer
 
 urlpatterns = [
     path("dashboard/", FamilyDashboardView.as_view(), name="family-dashboard"),
+    path("invitations/pending/", PendingInvitationsView.as_view(), name="family-invitations-pending"),
+    path("invitations/<str:token>/preview/", InvitationPreviewView.as_view(), name="family-invitation-preview"),
+    path("invitations/<str:token>/accept/", InvitationAcceptView.as_view(), name="family-invitation-accept"),
+    path("invitations/<str:token>/decline/", InvitationDeclineView.as_view(), name="family-invitation-decline"),
+    path("shared-with-me/", SharedWithMeListView.as_view(), name="family-shared-with-me"),
+    path(
+        "shared-with-me/<int:membership_id>/overview/",
+        SharedWithMeOverviewView.as_view(),
+        name="family-shared-with-me-overview",
+    ),
     path("", include(router.urls)),
 ]
