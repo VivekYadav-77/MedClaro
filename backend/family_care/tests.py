@@ -529,3 +529,177 @@ class FamilyCareApiTests(APITestCase):
         dash = lo_client.get("/api/v1/health-hub/dashboard/")
         self.assertEqual(dash.status_code, 200)
         self.assertTrue(any(item["kind"] == "pending_invite" for item in dash.data["family_updates"]))
+
+    def test_mutual_accept_and_unified_connections(self):
+        partner, partner_client = self._create_second_user_client("partner-a", "partner@example.com")
+        circle = FamilyCircle.objects.create(owner=self.user, name="Our Home")
+
+        inv = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {
+                "display_name": "Partner",
+                "email": partner.email,
+                "role": FamilyMembership.Role.CAREGIVER,
+                "request_mutual": True,
+            },
+            format="json",
+        )
+        self.assertEqual(inv.status_code, 201)
+        self.assertTrue(inv.data["request_mutual"])
+        tok = inv.data["token"]
+
+        preview = partner_client.get(f"/api/v1/family-care/invitations/{tok}/preview/")
+        self.assertEqual(preview.status_code, 200)
+        self.assertTrue(preview.data["request_mutual"])
+
+        accept = partner_client.post(
+            f"/api/v1/family-care/invitations/{tok}/accept/",
+            {"share_back": True, "share_back_preset": "full_family"},
+            format="json",
+        )
+        self.assertEqual(accept.status_code, 200)
+        self.assertTrue(accept.data["is_mutual"])
+
+        # Both users see a single unified mutual connection card
+        conn_owner = self.client.get("/api/v1/family-care/connections/")
+        self.assertEqual(conn_owner.status_code, 200)
+        self.assertEqual(len(conn_owner.data), 1)
+        self.assertEqual(conn_owner.data[0]["direction"], "mutual")
+        self.assertIsNotNone(conn_owner.data[0]["their_grant_to_me"])
+        self.assertIsNotNone(conn_owner.data[0]["my_grant_to_them"])
+
+        conn_partner = partner_client.get("/api/v1/family-care/connections/")
+        self.assertEqual(conn_partner.status_code, 200)
+        self.assertEqual(len(conn_partner.data), 1)
+        self.assertEqual(conn_partner.data[0]["direction"], "mutual")
+
+    def test_one_way_upgraded_via_share_back_and_full_overview(self):
+        from daily_health.models import LifestylePlan
+        from report_analysis.models import BiomarkerResult
+
+        report = ReportAnalysis.objects.filter(owner=self.user).first()
+        report.food_guidance = ["Cut back on fried foods"]
+        report.lifestyle_guidance = ["Walk 30 mins daily"]
+        report.save(update_fields=["food_guidance", "lifestyle_guidance"])
+        BiomarkerResult.objects.create(
+            analysis=report,
+            name="LDL Cholesterol",
+            value="154",
+            unit="mg/dL",
+            normal_range="< 100",
+            status=BiomarkerResult.MarkerStatus.HIGH,
+            severity=2,
+            summary="Slightly above target",
+        )
+        med = Medication.objects.filter(owner=self.user).first()
+        med.usage_guidance = "Take after dinner"
+        med.side_effects = ["Mild dizziness"]
+        med.save(update_fields=["usage_guidance", "side_effects"])
+        LifestylePlan.objects.create(
+            owner=self.user,
+            plan_type=LifestylePlan.PlanType.DIET,
+            title="Heart-friendly Vegetarian Plan",
+            summary="Lower LDL with oats and lentils.",
+            recommendations=["Include oats for breakfast"],
+            model_name="gemini-3.1-flash-lite",
+        )
+
+        relative, rel_client = self._create_second_user_client("rel-full", "relfull@example.com")
+        circle = FamilyCircle.objects.create(owner=self.user, name="Full Share")
+        inv = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {
+                "display_name": "Full Rel",
+                "email": relative.email,
+                "role": FamilyMembership.Role.CAREGIVER,
+                "permissions": list(
+                    [
+                        PermissionGrant.Permission.PROFILE,
+                        PermissionGrant.Permission.REPORTS,
+                        PermissionGrant.Permission.MEDICATIONS,
+                    ]
+                ),
+            },
+            format="json",
+        )
+        acc = rel_client.post(
+            f"/api/v1/family-care/invitations/{inv.data['token']}/accept/",
+            {"share_back": False},
+            format="json",
+        )
+        self.assertFalse(acc.data["is_mutual"])
+        mem_id = acc.data["membership_id"]
+
+        # One-way first
+        conn_rel = rel_client.get("/api/v1/family-care/connections/")
+        self.assertEqual(conn_rel.data[0]["direction"], "incoming")
+
+        # Upgrade via share-back
+        sb = rel_client.post(
+            f"/api/v1/family-care/shared-with-me/{mem_id}/share-back/",
+            {"preset": "caregiver"},
+            format="json",
+        )
+        self.assertEqual(sb.status_code, 200)
+        self.assertTrue(sb.data["is_mutual"])
+        conn_rel_after = rel_client.get("/api/v1/family-care/connections/")
+        self.assertEqual(conn_rel_after.data[0]["direction"], "mutual")
+
+        # Full overview includes biomarkers, guidance, side effects, lifestyle plans
+        ov = rel_client.get(f"/api/v1/family-care/shared-with-me/{mem_id}/overview/")
+        self.assertEqual(ov.status_code, 200)
+        self.assertEqual(ov.data["reports"]["active"][0]["biomarkers"][0]["name"], "LDL Cholesterol")
+        self.assertEqual(ov.data["reports"]["active"][0]["food_guidance"], ["Cut back on fried foods"])
+        self.assertEqual(ov.data["top_abnormal_biomarkers"][0]["name"], "LDL Cholesterol")
+        self.assertEqual(ov.data["medications"]["active"][0]["usage_guidance"], "Take after dinner")
+        self.assertEqual(ov.data["medications"]["active"][0]["side_effects"], ["Mild dizziness"])
+        self.assertEqual(len(ov.data["lifestyle_plans"]), 1)
+        # Denied sections remain strictly None
+        self.assertIsNone(ov.data["trends"])
+        self.assertIsNone(ov.data["journal"])
+
+    def test_care_circle_ai_is_permission_gated_and_audited_without_raw_question(self):
+        from unittest.mock import patch
+
+        relative, rel_client = self._create_second_user_client("ai-rel", "airel@example.com")
+        circle = FamilyCircle.objects.create(owner=self.user, name="AI Circle")
+        inv = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {
+                "display_name": "AI Rel",
+                "email": relative.email,
+                "role": FamilyMembership.Role.CAREGIVER,
+                "permissions": [PermissionGrant.Permission.REPORTS],
+            },
+            format="json",
+        )
+        acc = rel_client.post(f"/api/v1/family-care/invitations/{inv.data['token']}/accept/")
+        mem_id = acc.data["membership_id"]
+
+        secret_question = "Tell me about my sensitive private question XYZ123"
+        with patch("family_care.services._call_gemini_family_ai", return_value=""):
+            res = rel_client.post(
+                f"/api/v1/family-care/shared-with-me/{mem_id}/ask/",
+                {"question": secret_question},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("answer", res.data)
+        self.assertIn("reports", res.data["allowed_permissions"])
+        self.assertIn("journal", res.data["hidden_permissions"])
+        self.assertIn("Not currently shared with you", res.data["answer"])
+
+        # Audited under category=ai without storing raw question text
+        ai_audit = self.client.get(f"/api/v1/family-care/circles/{circle.id}/audit/?category=ai")
+        self.assertEqual(ai_audit.status_code, 200)
+        self.assertEqual(len(ai_audit.data), 1)
+        self.assertNotIn("XYZ123", str(ai_audit.data[0]))
+
+        # Stranger blocked
+        _, stranger_client = self._create_second_user_client("ai-stranger", "aistr@example.com")
+        blocked = stranger_client.post(
+            f"/api/v1/family-care/shared-with-me/{mem_id}/ask/",
+            {"question": "Hi"},
+            format="json",
+        )
+        self.assertEqual(blocked.status_code, 403)

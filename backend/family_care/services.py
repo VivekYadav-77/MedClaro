@@ -13,7 +13,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from ai_services.gemini_config import GEMINI_MODULES
-from daily_health.models import JournalEntry, SymptomLog
+from daily_health.models import JournalEntry, LifestylePlan, SymptomLog
 from daily_health.services import compute_weekly_progress
 from health_profiles.models import HealthProfile
 from health_trends.models import TrendInsight
@@ -34,6 +34,41 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 PROMPT_VERSION = "doctor-summary-v2-gemini"
+FAMILY_ASSISTANT_PROMPT_VERSION = "family-assistant-v1-gemini"
+
+FAMILY_AI_URGENT_TERMS = {
+    "chest pain",
+    "trouble breathing",
+    "shortness of breath",
+    "overdose",
+    "fainting",
+    "unconscious",
+    "stroke",
+    "severe allergic reaction",
+    "anaphylaxis",
+    "suicide",
+    "emergency",
+    "urgent",
+}
+
+FAMILY_ASSISTANT_SYSTEM_INSTRUCTION = (
+    "You are MedClaro helping a trusted family member or caregiver understand a loved one's "
+    "shared health records clearly and quickly.\n"
+    "Rules:\n"
+    "1. MATCH THE USER'S REQUESTED LENGTH & TONE. If they ask for 'short', 'quick', 'simple', "
+    "or 'in 3 lines', give a crisp, scannable answer in everyday words with zero filler.\n"
+    "2. STRICT PERMISSION BOUNDARY. You may ONLY discuss sections present in `shared_data`. "
+    "If the user asks about anything listed in `hidden_sections`, politely say that section "
+    "isn't currently shared with them and NEVER guess or invent values.\n"
+    "3. SEPARATE ACTIVE VS. HISTORICAL. Treat `active_today` (current reports, active medicines, "
+    "ongoing symptoms) as current status, and `historical_archive` (superseded reports, finished/"
+    "stopped/expired medicines, resolved symptoms) strictly as past history.\n"
+    "4. SAFETY FIRST. Clearly flag any critical/high medication warning (especially allergy conflicts) "
+    "and any mismatch flags (`taking_expired_rx`, `stopped_for_side_effect`, "
+    "`feels_worse_despite_stable_metrics`, `feels_better_despite_worsening_metrics`).\n"
+    "5. Use the loved one's name naturally, cite exact values/medicine names, and never diagnose, "
+    "prescribe, or tell them to change/stop a dose."
+)
 
 DOCTOR_SUMMARY_SYSTEM_INSTRUCTION = (
     "You are MedClaro preparing a concise, accurate, doctor-ready pre-visit health brief "
@@ -167,7 +202,15 @@ def invite_member(circle: FamilyCircle, actor, data: dict) -> FamilyInvitation:
         membership=membership,
         expires_at=timezone.now() + timedelta(days=data.get("expires_in_days", 14)),
     )
-    _audit(actor, circle, membership, "member_invited", f"Invited {membership.display_name}.")
+    request_mutual = bool(data.get("request_mutual", False))
+    _audit(
+        actor,
+        circle,
+        membership,
+        "member_invited",
+        f"Invited {membership.display_name}.",
+        metadata={"request_mutual": request_mutual},
+    )
     return invitation
 
 
@@ -200,6 +243,12 @@ def preview_invitation(invitation: FamilyInvitation) -> dict:
         .values_list("permission", flat=True)
     )
     is_expired = invitation.expires_at <= timezone.now()
+    invite_event = (
+        membership.audit_events.filter(action="member_invited")
+        .order_by("-created_at")
+        .first()
+    )
+    request_mutual = bool((invite_event.metadata or {}).get("request_mutual")) if invite_event else False
     return {
         "token": invitation.token,
         "status": FamilyInvitation.Status.EXPIRED if is_expired and invitation.status == FamilyInvitation.Status.PENDING else invitation.status,
@@ -212,11 +261,18 @@ def preview_invitation(invitation: FamilyInvitation) -> dict:
         "role": membership.role,
         "email": membership.email,
         "allowed_permissions": allowed_permissions,
+        "request_mutual": request_mutual,
     }
 
 
 @transaction.atomic
-def accept_invitation(invitation: FamilyInvitation, user) -> FamilyMembership:
+def accept_invitation(
+    invitation: FamilyInvitation,
+    user,
+    share_back: bool = False,
+    share_back_preset: str | None = None,
+    share_back_permissions: list[str] | None = None,
+) -> tuple[FamilyMembership, FamilyMembership | None]:
     if invitation.status == FamilyInvitation.Status.REVOKED:
         raise ValueError("This invitation has been revoked.")
     if invitation.expires_at <= timezone.now():
@@ -248,6 +304,129 @@ def accept_invitation(invitation: FamilyInvitation, user) -> FamilyMembership:
         membership,
         "invitation_accepted",
         f"{_display_name_for_user(user)} accepted invitation to {invitation.circle.name}.",
+    )
+
+    reciprocal_membership = None
+    if share_back:
+        reciprocal_membership = _enable_reciprocal_membership(
+            sharer=user,
+            recipient=invitation.circle.owner,
+            preset=share_back_preset or "full_family",
+            permissions=share_back_permissions,
+            role=_reciprocal_role_for(membership.role),
+        )
+    return membership, reciprocal_membership
+
+
+@transaction.atomic
+def enable_share_back(
+    incoming_membership: FamilyMembership,
+    user,
+    preset: str = "full_family",
+    permissions: list[str] | None = None,
+) -> FamilyMembership:
+    if incoming_membership.user_id != user.id or incoming_membership.status != FamilyMembership.Status.ACTIVE:
+        raise PermissionError("You do not have an active connection with this person.")
+    recipient = incoming_membership.circle.owner
+    if recipient.id == user.id:
+        raise ValueError("Cannot share back with yourself.")
+    return _enable_reciprocal_membership(
+        sharer=user,
+        recipient=recipient,
+        preset=preset,
+        permissions=permissions,
+        role=_reciprocal_role_for(incoming_membership.role),
+    )
+
+
+def _reciprocal_role_for(incoming_role: str) -> str:
+    mapping = {
+        FamilyMembership.Role.PARENT: FamilyMembership.Role.CHILD,
+        FamilyMembership.Role.CHILD: FamilyMembership.Role.PARENT,
+        FamilyMembership.Role.CAREGIVER: FamilyMembership.Role.CAREGIVER,
+        FamilyMembership.Role.EMERGENCY_CONTACT: FamilyMembership.Role.EMERGENCY_CONTACT,
+    }
+    return mapping.get(incoming_role, FamilyMembership.Role.CAREGIVER)
+
+
+def _ensure_primary_circle(user) -> FamilyCircle:
+    circle = FamilyCircle.objects.filter(owner=user, is_active=True).order_by("created_at").first()
+    if circle:
+        return circle
+    return create_family_circle(
+        owner=user,
+        name="My Care Circle",
+        description="Trusted loved ones sharing health updates with each other.",
+    )
+
+
+def _enable_reciprocal_membership(
+    sharer,
+    recipient,
+    preset: str = "full_family",
+    permissions: list[str] | None = None,
+    role: str = FamilyMembership.Role.CAREGIVER,
+) -> FamilyMembership:
+    circle = _ensure_primary_circle(sharer)
+    recipient_email = (getattr(recipient, "email", "") or "").strip().lower()
+    membership = (
+        FamilyMembership.objects.filter(circle=circle, user=recipient)
+        .exclude(role=FamilyMembership.Role.OWNER)
+        .first()
+    )
+    if not membership and recipient_email:
+        membership = (
+            FamilyMembership.objects.filter(circle=circle, email__iexact=recipient_email)
+            .exclude(role=FamilyMembership.Role.OWNER)
+            .first()
+        )
+    now = timezone.now()
+    if membership:
+        membership.user = recipient
+        membership.display_name = _display_name_for_user(recipient)
+        membership.email = recipient_email or membership.email
+        membership.status = FamilyMembership.Status.ACTIVE
+        membership.accepted_at = membership.accepted_at or now
+        membership.revoked_at = None
+        membership.save(
+            update_fields=["user", "display_name", "email", "status", "accepted_at", "revoked_at", "updated_at"]
+        )
+    else:
+        membership = FamilyMembership.objects.create(
+            circle=circle,
+            user=recipient,
+            display_name=_display_name_for_user(recipient),
+            email=recipient_email,
+            role=role,
+            status=FamilyMembership.Status.ACTIVE,
+            invited_by=sharer,
+            accepted_at=now,
+        )
+
+    if permissions is not None:
+        target_allowed = {p for p in permissions if p in ALL_PERMISSIONS}
+    else:
+        chosen_preset = preset if preset in PERMISSION_PRESETS else "full_family"
+        target_allowed = set(PERMISSION_PRESETS[chosen_preset])
+
+    for perm in ALL_PERMISSIONS:
+        PermissionGrant.objects.update_or_create(
+            membership=membership,
+            permission=perm,
+            defaults={
+                "is_allowed": perm in target_allowed,
+                "granted_by": sharer,
+                "expires_at": None,
+            },
+        )
+
+    _audit(
+        sharer,
+        circle,
+        membership,
+        "mutual_share_enabled",
+        f"{_display_name_for_user(sharer)} enabled mutual health sharing with {_display_name_for_user(recipient)}.",
+        metadata={"permissions": sorted(target_allowed)},
     )
     return membership
 
@@ -431,9 +610,11 @@ def archive_circle(circle: FamilyCircle, actor) -> FamilyCircle:
 def get_circle_audit_events(circle: FamilyCircle, category: str = "all"):
     qs = circle.audit_events.all().order_by("-created_at")
     if category == "views":
-        return qs.filter(action="viewed_shared_profile")
+        return qs.filter(action__in=["viewed_shared_profile", "asked_ai_about_shared_profile"])
+    if category == "ai":
+        return qs.filter(action="asked_ai_about_shared_profile")
     if category == "permissions":
-        return qs.filter(action__in=["permission_updated", "permission_preset_applied"])
+        return qs.filter(action__in=["permission_updated", "permission_preset_applied", "mutual_share_enabled"])
     if category == "invites":
         return qs.filter(
             action__in=[
@@ -557,6 +738,161 @@ def list_shared_with_me(user) -> list[dict]:
     return items
 
 
+def list_unified_connections(user) -> list[dict]:
+    """Merge incoming shared profiles and outgoing circle memberships into unified mutual/one-way cards."""
+    incoming_items = list_shared_with_me(user)
+    incoming_by_owner_id: dict[int, dict] = {}
+    incoming_memberships = (
+        FamilyMembership.objects.filter(
+            user=user,
+            status=FamilyMembership.Status.ACTIVE,
+            circle__is_active=True,
+        )
+        .exclude(circle__owner=user)
+        .select_related("circle", "circle__owner")
+    )
+    membership_owner_map = {m.id: m.circle.owner for m in incoming_memberships}
+    for item in incoming_items:
+        owner = membership_owner_map.get(item["membership_id"])
+        if owner:
+            incoming_by_owner_id[owner.id] = item
+
+    outgoing_memberships = list(
+        FamilyMembership.objects.filter(
+            circle__owner=user,
+            circle__is_active=True,
+        )
+        .exclude(role=FamilyMembership.Role.OWNER)
+        .select_related("circle", "user", "invitation")
+        .prefetch_related("permission_grants", "audit_events")
+        .order_by("-accepted_at", "-created_at")
+    )
+
+    connections: dict[str, dict] = {}
+    seen_incoming_owner_ids: set[int] = set()
+    now = timezone.now()
+
+    for mem in outgoing_memberships:
+        if mem.user_id:
+            key = f"user:{mem.user_id}"
+        elif mem.email:
+            key = f"email:{mem.email.lower()}"
+        else:
+            key = f"mem:{mem.id}"
+
+        inv = None
+        try:
+            inv = mem.invitation
+        except FamilyInvitation.DoesNotExist:
+            inv = None
+        inv_pending = bool(inv and inv.status == FamilyInvitation.Status.PENDING)
+        inv_expired = bool(
+            inv and (
+                inv.status == FamilyInvitation.Status.EXPIRED
+                or (inv_pending and inv.expires_at <= now)
+            )
+        )
+        last_view = (
+            mem.audit_events.filter(action="viewed_shared_profile")
+            .order_by("-created_at")
+            .values_list("created_at", flat=True)
+            .first()
+        )
+        invite_ev = (
+            mem.audit_events.filter(action="member_invited")
+            .order_by("-created_at")
+            .first()
+        )
+        request_mutual = bool((invite_ev.metadata or {}).get("request_mutual")) if invite_ev else False
+
+        my_grant = {
+            "id": mem.id,
+            "circle_id": mem.circle_id,
+            "circle_name": mem.circle.name,
+            "user": mem.user_id,
+            "display_name": mem.display_name,
+            "email": mem.email,
+            "role": mem.role,
+            "status": mem.status,
+            "accepted_at": mem.accepted_at,
+            "revoked_at": mem.revoked_at,
+            "created_at": mem.created_at,
+            "invitation_token": inv.token if inv_pending and not inv_expired else None,
+            "invitation_status": inv.status if inv else None,
+            "invitation_expired": inv_expired,
+            "invite_path": f"/family?invite={inv.token}" if inv_pending and not inv_expired else None,
+            "last_viewed_at": last_view,
+            "request_mutual": request_mutual,
+            "permission_grants": [
+                {
+                    "id": g.id,
+                    "permission": g.permission,
+                    "is_allowed": g.is_allowed,
+                    "expires_at": g.expires_at,
+                    "created_at": g.created_at,
+                }
+                for g in mem.permission_grants.all()
+            ],
+        }
+
+        their_grant = None
+        if mem.user_id and mem.user_id in incoming_by_owner_id:
+            their_grant = incoming_by_owner_id[mem.user_id]
+            seen_incoming_owner_ids.add(mem.user_id)
+
+        if mem.status == FamilyMembership.Status.ACTIVE and their_grant:
+            direction = "mutual"
+        elif their_grant:
+            direction = "incoming"
+        else:
+            direction = "outgoing"
+
+        existing = connections.get(key)
+        # Prefer active/invited entry over revoked if duplicate keys exist
+        if existing and existing["my_grant_to_them"] and existing["my_grant_to_them"]["status"] == "active":
+            continue
+
+        connections[key] = {
+            "connection_key": key,
+            "direction": direction,
+            "other_name": (their_grant["owner_name"] if their_grant else mem.display_name),
+            "other_email": (their_grant["owner_email"] if their_grant else mem.email),
+            "blood_group": their_grant["blood_group"] if their_grant else "",
+            "latest_health_score": their_grant["latest_health_score"] if their_grant else None,
+            "health_status": their_grant["health_status"] if their_grant else None,
+            "urgent_alert_count": their_grant["urgent_alert_count"] if their_grant else 0,
+            "last_updated": their_grant["last_updated"] if their_grant else mem.updated_at,
+            "my_grant_to_them": my_grant,
+            "their_grant_to_me": their_grant,
+        }
+
+    for owner_id, their_grant in incoming_by_owner_id.items():
+        if owner_id in seen_incoming_owner_ids:
+            continue
+        key = f"user:{owner_id}"
+        connections[key] = {
+            "connection_key": key,
+            "direction": "incoming",
+            "other_name": their_grant["owner_name"],
+            "other_email": their_grant["owner_email"],
+            "blood_group": their_grant["blood_group"],
+            "latest_health_score": their_grant["latest_health_score"],
+            "health_status": their_grant["health_status"],
+            "urgent_alert_count": their_grant["urgent_alert_count"],
+            "last_updated": their_grant["last_updated"],
+            "my_grant_to_them": None,
+            "their_grant_to_me": their_grant,
+        }
+
+    def _sort_key(c: dict) -> tuple:
+        dir_rank = {"mutual": 0, "incoming": 1, "outgoing": 2}[c["direction"]]
+        out_status = (c["my_grant_to_them"] or {}).get("status", "")
+        status_rank = 0 if out_status == "active" else 1 if out_status == "invited" else 2
+        return (dir_rank, status_rank, (c["other_name"] or "").lower())
+
+    return sorted(connections.values(), key=_sort_key)
+
+
 def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
     if membership.user_id != viewer.id or membership.status != FamilyMembership.Status.ACTIVE:
         raise PermissionError("You do not have active access to this shared profile.")
@@ -607,36 +943,65 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
         }
 
     if PermissionGrant.Permission.REPORTS in allowed:
-        active_reports, archived_reports = _categorize_reports(owner)
+        active_reports, archived_reports = _categorize_reports(owner, include_full_details=True)
         data["reports"] = {
             "active": active_reports,
             "archived": archived_reports,
         }
+        # Surface top abnormal biomarkers for the 5-second Overview tab
+        abnormal_markers: list[dict] = []
+        for report in active_reports:
+            for bm in report.get("biomarkers") or []:
+                if bm.get("status") in {"low", "high", "critical"}:
+                    abnormal_markers.append(
+                        {
+                            **bm,
+                            "report_title": report["document_title"],
+                            "source_date": report.get("source_date"),
+                        }
+                    )
+        abnormal_markers.sort(
+            key=lambda m: (
+                {"critical": 0, "high": 1, "low": 2}.get(m.get("status", ""), 3),
+                -(m.get("severity") or 0),
+            )
+        )
+        data["top_abnormal_biomarkers"] = abnormal_markers[:6]
+    else:
+        data["top_abnormal_biomarkers"] = []
 
     if PermissionGrant.Permission.TRENDS in allowed:
         data["trends"] = [
             {
                 "biomarker": trend.biomarker_name,
                 "label": trend.label,
+                "first_value": trend.first_value,
                 "latest_value": trend.latest_value,
+                "delta": trend.delta,
                 "unit": trend.unit,
-                "risk_awareness": trend.risk_awareness[:2],
+                "graph_points": trend.graph_points[:10],
+                "risk_awareness": trend.risk_awareness[:3],
+                "doctor_prompts": trend.doctor_prompts[:3],
             }
-            for trend in TrendInsight.objects.filter(owner=owner).order_by("label", "biomarker_name")[:10]
+            for trend in TrendInsight.objects.filter(owner=owner).order_by("label", "biomarker_name")[:12]
         ]
 
     if PermissionGrant.Permission.MEDICATIONS in allowed:
-        active_meds, past_meds, rx_flags = _categorize_medications(owner)
+        active_meds, past_meds, rx_flags = _categorize_medications(owner, include_full_details=True)
         warnings = list(
             MedicationWarning.objects.filter(
                 analysis__owner=owner,
                 severity__in=[
                     MedicationWarning.Severity.HIGH,
                     MedicationWarning.Severity.CRITICAL,
+                    MedicationWarning.Severity.MODERATE,
                 ],
             )
             .select_related("medication", "analysis")
-            .order_by("-created_at")[:6]
+            .order_by("-created_at")[:10]
+        )
+        warnings.sort(
+            key=lambda w: {"critical": 0, "high": 1, "moderate": 2}.get(w.severity, 3)
         )
         data["medications"] = {
             "active": active_meds,
@@ -646,8 +1011,10 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
                 {
                     "title": w.title,
                     "severity": w.severity,
+                    "warning_type": w.warning_type,
                     "medicine": w.medication.brand_name if w.medication else None,
                     "message": w.message,
+                    "action_prompt": w.action_prompt,
                     "is_expired_rx": w.analysis.is_expired,
                 }
                 for w in warnings
@@ -689,6 +1056,31 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
     if PermissionGrant.Permission.SYMPTOMS in allowed or PermissionGrant.Permission.JOURNAL in allowed:
         data["weekly_progress"] = compute_weekly_progress(owner)
 
+    if PermissionGrant.Permission.JOURNAL in allowed or PermissionGrant.Permission.REPORTS in allowed:
+        latest_plans = []
+        for plan_type in [LifestylePlan.PlanType.DIET, LifestylePlan.PlanType.EXERCISE]:
+            plan = (
+                LifestylePlan.objects.filter(owner=owner, plan_type=plan_type)
+                .order_by("-generated_at")
+                .first()
+            )
+            if plan:
+                latest_plans.append(
+                    {
+                        "id": plan.id,
+                        "plan_type": plan.plan_type,
+                        "title": plan.title,
+                        "summary": plan.summary,
+                        "recommendations": plan.recommendations[:6],
+                        "restrictions": plan.restrictions[:4],
+                        "doctor_consultation_prompts": plan.doctor_consultation_prompts[:3],
+                        "generated_at": plan.generated_at.isoformat(),
+                    }
+                )
+        data["lifestyle_plans"] = latest_plans
+    else:
+        data["lifestyle_plans"] = None
+
     if PermissionGrant.Permission.DOCTOR_SUMMARY in allowed:
         latest_summary = DoctorSummary.objects.filter(owner=owner).order_by("-generated_at").first()
         if latest_summary:
@@ -705,6 +1097,309 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
 
     data["care_brief"] = _build_shared_care_brief(data, allowed)
     return data
+
+
+def build_shared_ai_context(membership: FamilyMembership, viewer) -> tuple[dict, list[str], list[str]]:
+    """Build strictly permission-gated AI context plus explicit allowed and hidden lists."""
+    overview = build_shared_overview(membership, viewer)
+    allowed = overview["allowed_permissions"]
+    hidden = [p for p in ALL_PERMISSIONS if p not in set(allowed)]
+
+    active_today: dict = {}
+    historical_archive: dict = {}
+    shared_data: dict = {
+        "loved_one_name": overview["owner_name"],
+        "viewer_role": overview["role"],
+    }
+
+    if overview.get("profile"):
+        shared_data["profile"] = overview["profile"]
+    elif overview.get("emergency_profile"):
+        shared_data["emergency_profile"] = overview["emergency_profile"]
+
+    if overview.get("reports"):
+        active_today["current_reports"] = overview["reports"]["active"]
+        historical_archive["older_or_archived_reports"] = overview["reports"]["archived"]
+
+    if overview.get("medications"):
+        active_today["active_medicines"] = overview["medications"]["active"]
+        historical_archive["past_stopped_or_expired_medicines"] = overview["medications"]["past"]
+        shared_data["medication_warnings"] = overview["medications"]["warnings"]
+        shared_data["mismatch_flags"] = overview["medications"]["mismatch_flags"]
+
+    if overview.get("trends"):
+        shared_data["biomarker_trends"] = overview["trends"]
+
+    if overview.get("symptoms") is not None:
+        active_today["ongoing_symptoms"] = [s for s in overview["symptoms"] if not s.get("ended_at")]
+        historical_archive["resolved_symptoms"] = [s for s in overview["symptoms"] if s.get("ended_at")]
+
+    if overview.get("journal") is not None:
+        shared_data["recent_journal"] = overview["journal"]
+
+    if overview.get("weekly_progress"):
+        active_today["weekly_progress"] = overview["weekly_progress"]
+
+    if overview.get("lifestyle_plans"):
+        shared_data["lifestyle_plans"] = overview["lifestyle_plans"]
+
+    if overview.get("doctor_summary"):
+        shared_data["latest_doctor_summary"] = overview["doctor_summary"]
+
+    shared_data["active_today"] = active_today
+    shared_data["historical_archive"] = historical_archive
+    return shared_data, allowed, hidden
+
+
+def ask_shared_health_assistant(
+    membership: FamilyMembership,
+    viewer,
+    question: str,
+    history: list[dict] | None = None,
+) -> dict:
+    """Answer a caregiver/family question about a loved one strictly within shared permissions."""
+    if membership.user_id != viewer.id or membership.status != FamilyMembership.Status.ACTIVE:
+        raise PermissionError("You do not have active access to this shared profile.")
+    if not membership.circle.is_active:
+        raise PermissionError("This care circle is no longer active.")
+
+    owner = membership.circle.owner
+    allowed = _allowed_permissions_for(membership)
+    hidden = [p for p in ALL_PERMISSIONS if p not in allowed]
+
+    # Log transparent audit WITHOUT storing raw question text
+    _audit(
+        viewer,
+        membership.circle,
+        membership,
+        "asked_ai_about_shared_profile",
+        f"{_display_name_for_user(viewer)} asked Care Circle AI about {_display_name_for_user(owner)}.",
+        metadata={"permissions_accessed": sorted(allowed)},
+    )
+
+    shared_data, allowed_list, hidden_list = _assemble_shared_ai_payload(membership, owner, allowed)
+    lowered = question.lower()
+    safety_flags = sorted(term for term in FAMILY_AI_URGENT_TERMS if term in lowered)
+
+    config = GEMINI_MODULES["health_assistant"]
+    answer = _call_gemini_family_ai(config, shared_data, hidden_list, question, history or [], safety_flags)
+    if not answer:
+        answer = _family_ai_fallback_response(shared_data, hidden_list, safety_flags)
+
+    return {
+        "answer": answer,
+        "safety_flags": safety_flags,
+        "allowed_permissions": allowed_list,
+        "hidden_permissions": hidden_list,
+        "model_name": config.model,
+        "prompt_version": FAMILY_ASSISTANT_PROMPT_VERSION,
+        "sources_used": {
+            "reports": len((shared_data.get("active_today") or {}).get("current_reports") or []),
+            "active_medicines": len((shared_data.get("active_today") or {}).get("active_medicines") or []),
+            "warnings": len(shared_data.get("medication_warnings") or []),
+            "trends": len(shared_data.get("biomarker_trends") or []),
+            "ongoing_symptoms": len((shared_data.get("active_today") or {}).get("ongoing_symptoms") or []),
+        },
+    }
+
+
+def _assemble_shared_ai_payload(membership: FamilyMembership, owner, allowed: set[str]) -> tuple[dict, list[str], list[str]]:
+    profile = getattr(owner, "health_profile", None)
+    hidden = [p for p in ALL_PERMISSIONS if p not in allowed]
+    active_today: dict = {}
+    historical_archive: dict = {}
+    shared_data: dict = {
+        "loved_one_name": _display_name_for_user(owner),
+        "viewer_role": membership.role,
+    }
+
+    if PermissionGrant.Permission.PROFILE in allowed:
+        shared_data["profile"] = {
+            "identity": _profile_identity(profile, owner),
+            "known_conditions": _profile_relation(profile, "known_conditions", ["name", "status"]),
+            "allergies": _profile_relation(profile, "allergies", ["name", "reaction", "severity"]),
+        }
+    elif PermissionGrant.Permission.EMERGENCY_PROFILE in allowed:
+        shared_data["emergency_profile"] = build_emergency_profile(owner)
+
+    if PermissionGrant.Permission.REPORTS in allowed:
+        active_r, archived_r = _categorize_reports(owner, include_full_details=True)
+        active_today["current_reports"] = active_r
+        historical_archive["older_or_archived_reports"] = archived_r
+
+    if PermissionGrant.Permission.MEDICATIONS in allowed:
+        active_m, past_m, rx_flags = _categorize_medications(owner, include_full_details=True)
+        warnings = list(
+            MedicationWarning.objects.filter(
+                analysis__owner=owner,
+                severity__in=[
+                    MedicationWarning.Severity.HIGH,
+                    MedicationWarning.Severity.CRITICAL,
+                    MedicationWarning.Severity.MODERATE,
+                ],
+            )
+            .select_related("medication", "analysis")
+            .order_by("-created_at")[:8]
+        )
+        active_today["active_medicines"] = active_m
+        historical_archive["past_stopped_or_expired_medicines"] = past_m
+        shared_data["medication_warnings"] = [
+            {
+                "title": w.title,
+                "severity": w.severity,
+                "medicine": w.medication.brand_name if w.medication else None,
+                "message": w.message,
+                "is_expired_rx": w.analysis.is_expired,
+            }
+            for w in warnings
+        ]
+        shared_data["mismatch_flags"] = rx_flags
+
+    if PermissionGrant.Permission.TRENDS in allowed:
+        shared_data["biomarker_trends"] = [
+            {
+                "biomarker": t.biomarker_name,
+                "label": t.label,
+                "first_value": t.first_value,
+                "latest_value": t.latest_value,
+                "delta": t.delta,
+                "unit": t.unit,
+            }
+            for t in TrendInsight.objects.filter(owner=owner).order_by("label", "biomarker_name")[:12]
+        ]
+
+    if PermissionGrant.Permission.SYMPTOMS in allowed:
+        symptoms = list(SymptomLog.objects.filter(owner=owner).order_by("-started_at")[:10])
+        active_today["ongoing_symptoms"] = [
+            {
+                "symptom": s.symptom,
+                "severity": s.severity,
+                "pain_level": s.pain_level,
+                "started_at": s.started_at.isoformat(),
+                "doctor_consultation_recommended": s.doctor_consultation_recommended,
+            }
+            for s in symptoms
+            if s.ended_at is None
+        ]
+        historical_archive["resolved_symptoms"] = [
+            {"symptom": s.symptom, "ended_at": s.ended_at.isoformat()}
+            for s in symptoms
+            if s.ended_at is not None
+        ]
+
+    if PermissionGrant.Permission.JOURNAL in allowed:
+        shared_data["recent_journal"] = [
+            {
+                "entry_date": e.entry_date.isoformat(),
+                "title": e.title,
+                "mood": e.mood,
+                "stress": e.stress,
+                "sleep_hours": str(e.sleep_hours) if e.sleep_hours is not None else None,
+                "systolic_bp": e.systolic_bp,
+                "diastolic_bp": e.diastolic_bp,
+                "blood_sugar_mg_dl": e.blood_sugar_mg_dl,
+                "notes": e.notes[:140],
+            }
+            for e in JournalEntry.objects.filter(owner=owner).order_by("-entry_date", "-created_at")[:6]
+        ]
+
+    if PermissionGrant.Permission.SYMPTOMS in allowed or PermissionGrant.Permission.JOURNAL in allowed:
+        active_today["weekly_progress"] = compute_weekly_progress(owner)
+
+    if PermissionGrant.Permission.DOCTOR_SUMMARY in allowed:
+        ds = DoctorSummary.objects.filter(owner=owner).order_by("-generated_at").first()
+        if ds:
+            shared_data["latest_doctor_summary"] = {
+                "title": ds.title,
+                "narrative": (ds.summary_payload or {}).get("narrative"),
+                "questions_for_doctor": ds.questions_for_doctor[:5],
+            }
+
+    shared_data["active_today"] = active_today
+    shared_data["historical_archive"] = historical_archive
+    return shared_data, sorted(allowed), hidden
+
+
+def _call_gemini_family_ai(
+    config,
+    shared_data: dict,
+    hidden_sections: list[str],
+    question: str,
+    history: list[dict],
+    safety_flags: list[str],
+) -> str:
+    if not config.api_key:
+        return ""
+
+    history_lines = []
+    for item in history[-6:]:
+        role = str(item.get("role", "user")).upper()
+        content = str(item.get("content", "")).strip()
+        if content:
+            history_lines.append(f"{role}: {content}")
+
+    prompt = (
+        f"SHARED_DATA (only permitted sections):\n{json.dumps(shared_data, default=str)}\n\n"
+        f"HIDDEN_SECTIONS (do NOT reveal or invent anything for these): {', '.join(hidden_sections) or 'none'}\n\n"
+        + (f"RECENT_CHAT:\n" + "\n".join(history_lines) + "\n\n" if history_lines else "")
+        + f"CAREGIVER_QUESTION:\n{question}\n\n"
+        + (
+            f"SAFETY ALERT: Urgent keywords detected ({', '.join(safety_flags)}). "
+            "Strongly advise contacting a qualified doctor or local emergency services immediately.\n"
+            if safety_flags
+            else ""
+        )
+        + "Answer warmly, clearly, and concisely strictly from SHARED_DATA."
+    )
+    try:
+        client = genai.Client(api_key=config.api_key)
+        res = client.models.generate_content(
+            model=config.model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=FAMILY_ASSISTANT_SYSTEM_INSTRUCTION,
+                temperature=0.25,
+            ),
+        )
+        return (getattr(res, "text", None) or "").strip()
+    except Exception:
+        logger.exception("Care Circle Gemini AI call failed; using contextual fallback.")
+        return ""
+
+
+def _family_ai_fallback_response(shared_data: dict, hidden_sections: list[str], safety_flags: list[str]) -> str:
+    name = shared_data.get("loved_one_name", "Your loved one")
+    parts: list[str] = []
+    if safety_flags:
+        parts.append(
+            "If this is urgent or involves concerning symptoms, please contact a qualified doctor or emergency services right away."
+        )
+    active = shared_data.get("active_today") or {}
+    reports = active.get("current_reports") or []
+    meds = active.get("active_medicines") or []
+    warnings = [w for w in (shared_data.get("medication_warnings") or []) if w.get("severity") in {"high", "critical"}]
+    ongoing = active.get("ongoing_symptoms") or []
+
+    if reports:
+        latest = reports[0]
+        score = latest.get("health_score")
+        parts.append(
+            f"{name}'s latest shared report is **{latest['document_title']}**"
+            + (f" (score {score}/100)." if score is not None else ".")
+        )
+    if warnings:
+        parts.append(f"**Important warning:** {warnings[0]['title']} — {warnings[0]['message']}")
+    if meds:
+        med_names = ", ".join(m["brand_name"] for m in meds[:5])
+        parts.append(f"Active medicines: {med_names}.")
+    if ongoing:
+        parts.append(f"Ongoing symptoms: {', '.join(s['symptom'] for s in ongoing[:3])}.")
+    if hidden_sections:
+        pretty_hidden = ", ".join(h.replace("_", " ") for h in hidden_sections)
+        parts.append(f"*(Not currently shared with you: {pretty_hidden}.)*")
+    if not parts:
+        return f"I can only see the limited sections {name} has shared with you. Ask {name} to enable more areas if you need fuller health context."
+    return "\n\n".join(parts)
 
 
 def build_family_dashboard(owner) -> dict:
@@ -1066,15 +1761,14 @@ def access_emergency_share(share: EmergencyProfileShare) -> dict:
     return payload
 
 
-def _categorize_reports(owner) -> tuple[list[dict], list[dict]]:
-    reports = list(
-        ReportAnalysis.objects.filter(
-            owner=owner,
-            status=ReportAnalysis.ProcessingStatus.COMPLETED,
-        )
-        .select_related("document")
-        .order_by("-document__source_date", "-created_at")[:8]
-    )
+def _categorize_reports(owner, include_full_details: bool = False) -> tuple[list[dict], list[dict]]:
+    qs = ReportAnalysis.objects.filter(
+        owner=owner,
+        status=ReportAnalysis.ProcessingStatus.COMPLETED,
+    ).select_related("document")
+    if include_full_details:
+        qs = qs.prefetch_related("biomarkers")
+    reports = list(qs.order_by("-document__source_date", "-created_at")[:8])
     active: list[dict] = []
     archived: list[dict] = []
     for report in reports:
@@ -1087,11 +1781,28 @@ def _categorize_reports(owner) -> tuple[list[dict], list[dict]]:
             "source_date": report.document.source_date.isoformat() if report.document.source_date else None,
             "health_score": report.health_score,
             "health_status": report.health_status,
-            "key_findings": report.key_findings[:4],
+            "key_findings": report.key_findings[:5],
             "overall_summary": (report.analysis_payload or {}).get("overall_summary", ""),
             "system_freshness": freshness,
             "user_status": user_status or freshness,
         }
+        if include_full_details:
+            item["food_guidance"] = report.food_guidance[:6]
+            item["lifestyle_guidance"] = report.lifestyle_guidance[:6]
+            item["doctor_prompts"] = report.doctor_prompts[:5]
+            item["disclaimer"] = report.disclaimer
+            item["biomarkers"] = [
+                {
+                    "name": bm.name,
+                    "value": bm.value,
+                    "unit": bm.unit,
+                    "normal_range": bm.normal_range,
+                    "status": bm.status,
+                    "severity": bm.severity,
+                    "summary": bm.summary,
+                }
+                for bm in report.biomarkers.all()
+            ]
         if user_status in {"superseded", "archived"} or freshness == "historical":
             archived.append(item)
         else:
@@ -1099,7 +1810,7 @@ def _categorize_reports(owner) -> tuple[list[dict], list[dict]]:
     return active, archived
 
 
-def _categorize_medications(owner) -> tuple[list[dict], list[dict], list[str]]:
+def _categorize_medications(owner, include_full_details: bool = False) -> tuple[list[dict], list[dict], list[str]]:
     meds = list(
         Medication.objects.filter(owner=owner)
         .select_related("analysis", "analysis__document")
@@ -1141,6 +1852,13 @@ def _categorize_medications(owner) -> tuple[list[dict], list[dict], list[str]]:
             "frequency": schedule.frequency if schedule else "",
             "timing": schedule.timing if schedule else "",
         }
+        if include_full_details:
+            med_obj["usage_guidance"] = medication.usage_guidance
+            med_obj["side_effects"] = medication.side_effects[:6]
+            med_obj["food_warnings"] = medication.food_warnings[:4]
+            med_obj["alcohol_warning"] = medication.alcohol_warning
+            med_obj["driving_warning"] = medication.driving_warning
+            med_obj["pregnancy_breastfeeding_note"] = medication.pregnancy_breastfeeding_note
         if user_status in {"completed", "stopped", "paused"}:
             past.append(med_obj)
             if user_status == "stopped" and "side effect" in user_reason.lower():

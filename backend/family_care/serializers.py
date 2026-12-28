@@ -137,6 +137,41 @@ class InviteMemberSerializer(serializers.Serializer):
         child=serializers.ChoiceField(choices=PermissionGrant.Permission.choices),
         required=False,
     )
+    request_mutual = serializers.BooleanField(required=False, default=False)
+
+
+class AcceptInvitationSerializer(serializers.Serializer):
+    share_back = serializers.BooleanField(required=False, default=False)
+    share_back_preset = serializers.ChoiceField(
+        choices=["emergency_only", "caregiver", "doctor_visit", "full_family"],
+        required=False,
+        default="full_family",
+    )
+    share_back_permissions = serializers.ListField(
+        child=serializers.ChoiceField(choices=PermissionGrant.Permission.choices),
+        required=False,
+    )
+
+
+class ShareBackSerializer(serializers.Serializer):
+    preset = serializers.ChoiceField(
+        choices=["emergency_only", "caregiver", "doctor_visit", "full_family"],
+        required=False,
+        default="full_family",
+    )
+    permissions = serializers.ListField(
+        child=serializers.ChoiceField(choices=PermissionGrant.Permission.choices),
+        required=False,
+    )
+
+
+class SharedAskSerializer(serializers.Serializer):
+    question = serializers.CharField(min_length=2, max_length=1200)
+    history = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+    )
 
 
 class FamilyInvitationSerializer(serializers.ModelSerializer):
@@ -145,6 +180,7 @@ class FamilyInvitationSerializer(serializers.ModelSerializer):
     invited_by_name = serializers.SerializerMethodField()
     invite_path = serializers.SerializerMethodField()
     is_expired = serializers.SerializerMethodField()
+    request_mutual = serializers.SerializerMethodField()
 
     class Meta:
         model = FamilyInvitation
@@ -157,6 +193,7 @@ class FamilyInvitationSerializer(serializers.ModelSerializer):
             "invite_path",
             "status",
             "is_expired",
+            "request_mutual",
             "expires_at",
             "accepted_at",
             "revoked_at",
@@ -174,6 +211,10 @@ class FamilyInvitationSerializer(serializers.ModelSerializer):
 
     def get_is_expired(self, obj):
         return obj.expires_at <= timezone.now()
+
+    def get_request_mutual(self, obj):
+        event = obj.membership.audit_events.filter(action="member_invited").order_by("-created_at").first()
+        return bool((event.metadata or {}).get("request_mutual")) if event else False
 
 
 class FamilyAccessAuditSerializer(serializers.ModelSerializer):

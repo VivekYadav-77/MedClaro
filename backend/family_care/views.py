@@ -15,6 +15,7 @@ from .models import (
     FamilyMembership,
 )
 from .serializers import (
+    AcceptInvitationSerializer,
     DoctorSummarySerializer,
     EmergencyProfileShareSerializer,
     EmergencyShareCreateSerializer,
@@ -25,23 +26,28 @@ from .serializers import (
     PermissionGrantSerializer,
     PermissionPresetSerializer,
     PermissionToggleSerializer,
+    ShareBackSerializer,
+    SharedAskSerializer,
 )
 from .services import (
     accept_invitation,
     access_emergency_share,
     apply_permission_preset,
     archive_circle,
+    ask_shared_health_assistant,
     build_emergency_preview,
     build_family_dashboard,
     build_shared_overview,
     create_emergency_share,
     decline_invitation,
+    enable_share_back,
     generate_doctor_summary,
     get_circle_audit_events,
     get_pending_invitations_for_user,
     invite_member,
     leave_shared_circle,
     list_shared_with_me,
+    list_unified_connections,
     preview_invitation,
     resend_invitation,
     revoke_membership,
@@ -82,11 +88,19 @@ class InvitationAcceptView(APIView):
 
     def post(self, request, token: str):
         invitation = get_object_or_404(
-            FamilyInvitation.objects.select_related("circle", "membership"),
+            FamilyInvitation.objects.select_related("circle", "circle__owner", "membership"),
             token=token,
         )
+        serializer = AcceptInvitationSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
         try:
-            membership = accept_invitation(invitation, request.user)
+            membership, reciprocal = accept_invitation(
+                invitation,
+                request.user,
+                share_back=serializer.validated_data.get("share_back", False),
+                share_back_preset=serializer.validated_data.get("share_back_preset"),
+                share_back_permissions=serializer.validated_data.get("share_back_permissions"),
+            )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
@@ -95,6 +109,8 @@ class InvitationAcceptView(APIView):
                 "circle_id": membership.circle_id,
                 "circle_name": membership.circle.name,
                 "status": membership.status,
+                "is_mutual": reciprocal is not None,
+                "reciprocal_membership_id": reciprocal.id if reciprocal else None,
             },
             status=status.HTTP_200_OK,
         )
@@ -137,6 +153,69 @@ class SharedWithMeOverviewView(APIView):
         except PermissionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         return Response(data)
+
+
+class ConnectionsListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(list_unified_connections(request.user))
+
+
+class SharedWithMeShareBackView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, membership_id: int):
+        membership = get_object_or_404(
+            FamilyMembership.objects.select_related("circle", "circle__owner"),
+            id=membership_id,
+        )
+        serializer = ShareBackSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        try:
+            reciprocal = enable_share_back(
+                incoming_membership=membership,
+                user=request.user,
+                preset=serializer.validated_data.get("preset", "full_family"),
+                permissions=serializer.validated_data.get("permissions"),
+            )
+        except PermissionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {
+                "reciprocal_membership_id": reciprocal.id,
+                "circle_id": reciprocal.circle_id,
+                "status": reciprocal.status,
+                "is_mutual": True,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SharedWithMeAskView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, membership_id: int):
+        membership = get_object_or_404(
+            FamilyMembership.objects.select_related("circle", "circle__owner").prefetch_related(
+                "permission_grants"
+            ),
+            id=membership_id,
+        )
+        serializer = SharedAskSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            result = ask_shared_health_assistant(
+                membership=membership,
+                viewer=request.user,
+                question=serializer.validated_data["question"],
+                history=serializer.validated_data.get("history") or [],
+            )
+        except PermissionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        return Response(result, status=status.HTTP_200_OK)
 
 
 class SharedWithMeLeaveView(APIView):
