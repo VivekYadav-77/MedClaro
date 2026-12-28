@@ -48,20 +48,32 @@ textarea {
 
 [data-contrast="high"] {
   --color-background: #ffffff;
-  --color-muted-surface: #eef2f6;
-  --color-border: #6b7280;
-  --color-primary: #0b57d0;
+  --color-muted-surface: #e2e8f0;
+  --color-border: #475569;
+  --color-primary: #0b4fb3;
+  --color-text: #0f172a;
 }
 
-[data-senior-mode="true"] body {
-  font-size: 18px;
+[data-contrast="high"] .text-slate-400,
+[data-contrast="high"] .text-slate-500 {
+  color: #334155;
 }
 
-[data-text-size="large"] body {
-  font-size: 17px;
+[data-contrast="high"] .border-slate-200,
+[data-contrast="high"] .border-slate-200\/80 {
+  border-color: #64748b;
 }
 
-[data-text-size="extra_large"] body {
+/* Scale html font-size so all Tailwind rem typography scales cleanly app-wide */
+html[data-senior-mode="true"][data-text-size="standard"] {
+  font-size: 17.5px;
+}
+
+html[data-text-size="large"] {
+  font-size: 17.5px;
+}
+
+html[data-text-size="extra_large"] {
   font-size: 19px;
 }
 

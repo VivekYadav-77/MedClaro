@@ -56,22 +56,55 @@ class AccessibilityApiTests(APITestCase):
         self.assertIn("read_aloud_targets", response.data["voice_workflow"])
 
     def test_create_localized_content_artifact(self):
-        response = self.client.post(
-            "/api/v1/accessibility/localized-content/",
-            {
-                "source_type": "assistant",
-                "language": "hi",
-                "original_text": "Take this medicine after food.",
-                "literacy_level": "simple",
-            },
-            format="json",
-        )
+        from unittest.mock import patch
+
+        with patch(
+            "accessibility.services._translate_text",
+            return_value=("यह दवा खाना खाने के बाद लें।", True),
+        ):
+            response = self.client.post(
+                "/api/v1/accessibility/localized-content/",
+                {
+                    "source_type": "assistant",
+                    "language": "hi",
+                    "original_text": "Take this medicine after food.",
+                    "literacy_level": "simple",
+                },
+                format="json",
+            )
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.data["model_name"], "gemini-3.1-flash-lite")
-        self.assertIn("Hindi draft", response.data["localized_text"])
-        self.assertTrue(response.data["quality_checks"])
+        self.assertEqual(response.data["localized_text"], "यह दवा खाना खाने के बाद लें।")
+        self.assertTrue(any("Gemini" in c for c in response.data["quality_checks"]))
         self.assertEqual(LocalizedContentArtifact.objects.filter(owner=self.user).count(), 1)
+
+    def test_localized_content_falls_back_when_gemini_unavailable(self):
+        from unittest.mock import patch
+
+        with patch("accessibility.services._translate_text", return_value=("[Hindi draft] Take after food.", False)):
+            response = self.client.post(
+                "/api/v1/accessibility/localized-content/",
+                {
+                    "source_type": "assistant",
+                    "language": "hi",
+                    "original_text": "Take after food.",
+                },
+                format="json",
+            )
+        self.assertEqual(response.status_code, 201)
+        self.assertIn("Hindi draft", response.data["localized_text"])
+
+    def test_simplified_dashboard_uses_configured_one_click_actions(self):
+        self.client.patch(
+            "/api/v1/accessibility/preferences/",
+            {"one_click_actions": ["medicine_reminders", "family_contact"]},
+            format="json",
+        )
+        res = self.client.get("/api/v1/accessibility/simplified-dashboard/")
+        self.assertEqual(res.status_code, 200)
+        labels = [item["label"] for item in res.data["important_actions"]]
+        self.assertEqual(labels, ["Medicines", "Family Care"])
 
     def test_create_voice_summary_artifact(self):
         response = self.client.post(

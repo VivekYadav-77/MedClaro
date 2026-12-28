@@ -156,14 +156,30 @@ export function CopyQuestionsButton({
   );
 }
 
+const SPEECH_LANG_MAP: Record<string, string> = {
+  en: "en-IN",
+  hi: "hi-IN",
+  bn: "bn-IN",
+  ta: "ta-IN",
+  te: "te-IN",
+  mr: "mr-IN",
+  gu: "gu-IN",
+  kn: "kn-IN",
+  ml: "ml-IN",
+  pa: "pa-IN",
+  ur: "ur-PK"
+};
+
 export function ReadAloudButton({
   text,
   label = "Listen",
-  stopLabel = "Stop"
+  stopLabel = "Stop",
+  language
 }: {
   text: string;
   label?: string;
   stopLabel?: string;
+  language?: string;
 }) {
   const [supported, setSupported] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -195,7 +211,10 @@ export function ReadAloudButton({
     }
     synth.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 0.96;
+    const activeLang = (language || document.documentElement.lang || "en").toLowerCase();
+    utterance.lang = SPEECH_LANG_MAP[activeLang] || activeLang || "en-IN";
+    const isSenior = document.documentElement.dataset.seniorMode === "true";
+    utterance.rate = isSenior ? 0.84 : 0.96;
     utterance.onend = () => setSpeaking(false);
     utterance.onerror = () => setSpeaking(false);
     setSpeaking(true);
