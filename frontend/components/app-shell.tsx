@@ -3,6 +3,7 @@
 import {
   Activity,
   Bell,
+  ChevronDown,
   CircleHelp,
   FileText,
   HeartPulse,
@@ -18,18 +19,21 @@ import {
   ShieldCheck,
   TestTube2,
   Type,
+  UserCog,
+  UserRound,
   Users,
   Volume2,
   X,
   type LucideIcon
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { StatusBadge, Tooltip } from "@/components/design-system";
+import { UserAvatar } from "@/components/user-avatar";
 import { useAccessibilityPreferences } from "@/lib/accessibility";
 import { apiGet } from "@/lib/api";
-import { useSession } from "@/lib/session";
+import { getUserDisplayName, getUserFirstName, useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
 type NavItem = {
@@ -52,6 +56,7 @@ const primaryNavItems: NavItem[] = [
 ];
 
 const secondaryNavItems: NavItem[] = [
+  { href: "/account", label: "Account", icon: UserCog },
   { href: "/accessibility", label: "Settings", icon: Settings },
   { href: "/medical-disclaimer", label: "Help & Safety", icon: CircleHelp },
   { href: "/future", label: "Future Ecosystem", icon: LifeBuoy },
@@ -186,7 +191,7 @@ export function TabletRail() {
 }
 
 export function TopBar({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) {
-  const { isReady, isSignedIn, signOut, user } = useSession();
+  const { isReady, isSignedIn } = useSession();
 
   return (
     <header className="sticky top-0 z-20 border-b border-claro-border bg-white/95 shadow-shell backdrop-blur">
@@ -226,16 +231,7 @@ export function TopBar({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) {
           </button>
 
           {isReady && isSignedIn ? (
-            <button
-              className="inline-flex min-h-11 items-center gap-2 rounded-md border border-slate-300 px-3 text-sm font-semibold text-slate-700 hover:bg-slate-100"
-              type="button"
-              onClick={signOut}
-            >
-              <LogOut className="h-4 w-4" aria-hidden />
-              <span className="hidden sm:inline">
-                {user?.username ?? user?.email ?? "Sign out"}
-              </span>
-            </button>
+            <AccountMenu />
           ) : (
             <Link
               className="inline-flex min-h-11 items-center rounded-md bg-claro-blue px-3 text-sm font-semibold text-white hover:bg-blue-700"
@@ -247,6 +243,122 @@ export function TopBar({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) {
         </div>
       </div>
     </header>
+  );
+}
+
+function AccountMenu() {
+  const { user, signOut } = useSession();
+  const router = useRouter();
+  const pathname = usePathname();
+  const [open, setOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!open) return;
+    function handlePointerDown(event: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  const fullName = getUserDisplayName(user);
+  const shortName = getUserFirstName(user) || fullName;
+
+  return (
+    <div className="relative" ref={menuRef}>
+      <button
+        type="button"
+        aria-label="Open account menu"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => setOpen((current) => !current)}
+        className="inline-flex min-h-11 items-center gap-2 rounded-full border border-slate-200 bg-white py-1 pl-1 pr-2.5 text-sm font-semibold text-claro-ink transition hover:border-slate-300 hover:bg-slate-50"
+      >
+        <UserAvatar user={user} size="sm" />
+        <span className="hidden max-w-[120px] truncate sm:inline">{shortName}</span>
+        <ChevronDown
+          className={cn("h-4 w-4 text-slate-400 transition", open && "rotate-180")}
+          aria-hidden
+        />
+      </button>
+
+      {open ? (
+        <div
+          role="menu"
+          className="absolute right-0 top-12 z-40 w-[min(86vw,272px)] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+        >
+          <div className="flex items-center gap-3 border-b border-slate-100 px-4 py-3.5">
+            <UserAvatar user={user} size="md" />
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold text-claro-ink">{fullName}</p>
+              <p className="truncate text-xs text-slate-500">
+                {user?.email || (user?.username ? `@${user.username}` : "")}
+              </p>
+            </div>
+          </div>
+
+          <div className="p-1.5">
+            <Link
+              role="menuitem"
+              href="/account"
+              onClick={() => setOpen(false)}
+              className="flex min-h-10 items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-700 transition hover:bg-slate-100 hover:text-claro-ink"
+            >
+              <UserCog className="h-4 w-4 text-claro-blue" aria-hidden />
+              Account settings
+            </Link>
+            <Link
+              role="menuitem"
+              href="/profile"
+              onClick={() => setOpen(false)}
+              className="flex min-h-10 items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-700 transition hover:bg-slate-100 hover:text-claro-ink"
+            >
+              <UserRound className="h-4 w-4 text-claro-mint" aria-hidden />
+              Health profile
+            </Link>
+            <Link
+              role="menuitem"
+              href="/accessibility"
+              onClick={() => setOpen(false)}
+              className="flex min-h-10 items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-slate-700 transition hover:bg-slate-100 hover:text-claro-ink"
+            >
+              <Settings className="h-4 w-4 text-slate-500" aria-hidden />
+              Access &amp; language
+            </Link>
+          </div>
+
+          <div className="border-t border-slate-100 p-1.5">
+            <button
+              role="menuitem"
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                signOut();
+                router.push("/signin");
+              }}
+              className="flex min-h-10 w-full items-center gap-2.5 rounded-xl px-3 text-sm font-medium text-claro-rose transition hover:bg-rose-50"
+            >
+              <LogOut className="h-4 w-4" aria-hidden />
+              Sign out
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

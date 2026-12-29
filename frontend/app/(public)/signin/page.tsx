@@ -80,7 +80,7 @@ export default function SignInPage() {
           </div>
           <div className="mt-5 space-y-4">
             <label className="block font-medium text-slate-700">
-              Username
+              Username or email
               <input
                 className={inputClass}
                 autoComplete="username"

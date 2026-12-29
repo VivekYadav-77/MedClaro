@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
@@ -13,6 +14,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  UserCog,
   UserRound,
   Users
 } from "lucide-react";
@@ -280,13 +282,22 @@ export default function ProfilePage() {
           </p>
         </div>
 
-        <button
-          className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
-          type="submit"
-          disabled={status === "saving"}
-        >
-          {status === "saving" ? "Saving..." : isDirty ? "Save changes" : "Save profile"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link
+            href="/account"
+            className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50"
+          >
+            <UserCog className="h-4 w-4 text-claro-blue" aria-hidden />
+            Account settings
+          </Link>
+          <button
+            className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+            type="submit"
+            disabled={status === "saving"}
+          >
+            {status === "saving" ? "Saving..." : isDirty ? "Save changes" : "Save profile"}
+          </button>
+        </div>
       </div>
 
       {/* Calm Status Feedback */}

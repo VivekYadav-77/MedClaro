@@ -117,6 +117,19 @@ export const accountsApi = {
   register: <T>(body: unknown) => apiJson<T>("/accounts/register/", { method: "POST", body }),
   login: <T>(body: unknown) => apiJson<T>("/accounts/login/", { method: "POST", body }),
   me: <T>(token: string) => apiGet<T>("/accounts/me/", token),
+  updateMe: <T>(body: unknown, token: string) =>
+    apiJson<T>("/accounts/me/", { method: "PATCH", token, body }),
+  uploadAvatar: <T>(file: File, token: string) => {
+    const formData = new FormData();
+    formData.append("avatar", file);
+    return apiForm<T>("/accounts/me/avatar/", { method: "POST", token, body: formData });
+  },
+  deleteAvatar: <T>(token: string) =>
+    apiJson<T>("/accounts/me/avatar/", { method: "DELETE", token }),
+  changePassword: <T>(body: unknown, token: string) =>
+    apiJson<T>("/accounts/change-password/", { method: "POST", token, body }),
+  deleteAccount: <T>(body: unknown, token: string) =>
+    apiJson<T>("/accounts/delete/", { method: "POST", token, body }),
   logout: <T>(token: string) =>
     apiJson<T>("/accounts/logout/", { method: "POST", token })
 };

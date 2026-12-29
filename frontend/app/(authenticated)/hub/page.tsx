@@ -26,7 +26,7 @@ import {
 import { ReadAloudButton, formatLocalDate } from "@/components/analysis-helpers";
 import { LoadingState, UnauthorizedState } from "@/components/app-states";
 import { apiGet, apiJson } from "@/lib/api";
-import { useSession } from "@/lib/session";
+import { getUserFirstName, useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
 type HubAlert = {
@@ -230,9 +230,9 @@ export default function HubPage() {
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
     const prefix = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
-    const name = user?.username ? `, ${user.username}` : "";
-    return `${prefix}${name}`;
-  }, [user?.username]);
+    const firstName = getUserFirstName(user);
+    return firstName ? `${prefix}, ${firstName}` : prefix;
+  }, [user]);
 
   const urgentAlert = useMemo(
     () =>
