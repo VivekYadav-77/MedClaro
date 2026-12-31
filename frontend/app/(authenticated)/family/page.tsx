@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Check,
+  CheckCircle2,
   ChevronRight,
   Clock,
   Copy,
@@ -19,10 +20,13 @@ import {
   Lock,
   Mail,
   MoreHorizontal,
+  PauseCircle,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Stethoscope,
   Trash2,
@@ -211,6 +215,144 @@ const PRESET_PERMS: Record<SimplePreset, PermissionKey[]> = {
   emergency_only: ["emergency_profile"]
 };
 
+const DOCTOR_VISIT_PERMS: PermissionKey[] = [
+  "profile",
+  "reports",
+  "trends",
+  "medications",
+  "symptoms",
+  "doctor_summary"
+];
+
+type DetectedPreset = PresetKey | "custom";
+
+const PRIVACY_PRESET_OPTIONS: Array<{
+  key: PresetKey;
+  label: string;
+  shortLabel: string;
+  desc: string;
+  activeCardClass: string;
+  activePillClass: string;
+  activeBadgeClass: string;
+  checkBgClass: string;
+}> = [
+  {
+    key: "full_family",
+    label: "Full health",
+    shortLabel: "Full health",
+    desc: "All 8 areas: reports, medicines, daily logs & AI",
+    activeCardClass: "border-emerald-600 bg-emerald-50/75 text-emerald-950 ring-2 ring-emerald-100",
+    activePillClass: "border-emerald-600 bg-emerald-600 text-white shadow-sm",
+    activeBadgeClass: "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200",
+    checkBgClass: "bg-emerald-600 text-white"
+  },
+  {
+    key: "caregiver",
+    label: "Basic care",
+    shortLabel: "Basic care",
+    desc: "Profile, allergies, medicines & symptoms",
+    activeCardClass: "border-claro-blue bg-blue-50/75 text-slate-900 ring-2 ring-blue-100",
+    activePillClass: "border-claro-blue bg-claro-blue text-white shadow-sm",
+    activeBadgeClass: "bg-blue-50 text-claro-blue ring-1 ring-blue-200",
+    checkBgClass: "bg-claro-blue text-white"
+  },
+  {
+    key: "emergency_only",
+    label: "Emergency only",
+    shortLabel: "Emergency",
+    desc: "Emergency card (blood group, allergies & contacts)",
+    activeCardClass: "border-amber-500 bg-amber-50/80 text-amber-950 ring-2 ring-amber-100",
+    activePillClass: "border-amber-500 bg-amber-500 text-white shadow-sm",
+    activeBadgeClass: "bg-amber-50 text-amber-800 ring-1 ring-amber-200",
+    checkBgClass: "bg-amber-500 text-white"
+  },
+  {
+    key: "pause_all",
+    label: "Paused",
+    shortLabel: "Paused",
+    desc: "Temporarily blocks all access without removing",
+    activeCardClass: "border-rose-500 bg-rose-50/80 text-rose-950 ring-2 ring-rose-100",
+    activePillClass: "border-rose-600 bg-rose-600 text-white shadow-sm",
+    activeBadgeClass: "bg-rose-50 text-rose-700 ring-1 ring-rose-200",
+    checkBgClass: "bg-rose-600 text-white"
+  }
+];
+
+function sameKeySet(a: PermissionKey[], b: PermissionKey[]) {
+  if (a.length !== b.length) return false;
+  const setB = new Set(b);
+  return a.every((item) => setB.has(item));
+}
+
+function getGrantPrivacySummary(grant: OutgoingGrant) {
+  const now = Date.now();
+  const activeGrants = grant.permission_grants.filter(
+    (g) => g.is_allowed && (!g.expires_at || new Date(g.expires_at).getTime() > now)
+  );
+  const activeKeys = activeGrants.map((g) => g.permission);
+  const count = activeKeys.length;
+  const total = PERMISSION_META.length;
+
+  let preset: DetectedPreset = "custom";
+  let label = "Custom";
+  let badgeClass = "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200";
+  let dotClass = "bg-indigo-500";
+
+  if (count === 0) {
+    preset = "pause_all";
+    label = "Paused";
+    badgeClass = "bg-rose-50 text-rose-700 ring-1 ring-rose-200";
+    dotClass = "bg-rose-500";
+  } else if (sameKeySet(activeKeys, PRESET_PERMS.full_family)) {
+    preset = "full_family";
+    label = "Full health";
+    badgeClass = "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200";
+    dotClass = "bg-emerald-500";
+  } else if (sameKeySet(activeKeys, PRESET_PERMS.caregiver)) {
+    preset = "caregiver";
+    label = "Basic care";
+    badgeClass = "bg-blue-50 text-claro-blue ring-1 ring-blue-200";
+    dotClass = "bg-claro-blue";
+  } else if (sameKeySet(activeKeys, PRESET_PERMS.emergency_only)) {
+    preset = "emergency_only";
+    label = "Emergency only";
+    badgeClass = "bg-amber-50 text-amber-800 ring-1 ring-amber-200";
+    dotClass = "bg-amber-500";
+  } else if (sameKeySet(activeKeys, DOCTOR_VISIT_PERMS)) {
+    preset = "doctor_visit";
+    label = "Doctor visit";
+    badgeClass = "bg-teal-50 text-teal-700 ring-1 ring-teal-200";
+    dotClass = "bg-teal-500";
+  }
+
+  const expiringDates = activeGrants
+    .map((g) => (g.expires_at ? new Date(g.expires_at).getTime() : null))
+    .filter((t): t is number => t !== null && Number.isFinite(t))
+    .sort((a, b) => a - b);
+
+  const earliestExpiry = expiringDates.length ? new Date(expiringDates[0]).toISOString() : null;
+
+  return {
+    activeKeys,
+    preset,
+    label,
+    count,
+    total,
+    isPaused: count === 0,
+    earliestExpiry,
+    badgeClass,
+    dotClass
+  };
+}
+
+function guessDurationFromExpiry(earliestExpiry: string | null): string {
+  if (!earliestExpiry) return "ongoing";
+  const remainingDays = (new Date(earliestExpiry).getTime() - Date.now()) / (1000 * 60 * 60 * 24);
+  if (remainingDays <= 1.5) return "1";
+  if (remainingDays <= 10) return "7";
+  return "30";
+}
+
 const DURATION_OPTIONS = [
   { hours: 6, label: "6h" },
   { hours: 24, label: "24h" },
@@ -286,12 +428,17 @@ function FamilyCareContent() {
   // Navigation
   const [openMembershipId, setOpenMembershipId] = useState<number | null>(null);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
+  const openMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Centered Privacy Modal (no tall right-side drawer!)
   const [privacyConnKey, setPrivacyConnKey] = useState<string | null>(null);
   const [privacyDuration, setPrivacyDuration] = useState<string>("ongoing");
+  const [savedPrivacyDuration, setSavedPrivacyDuration] = useState<string>("ongoing");
   const [showFineTune, setShowFineTune] = useState(false);
   const [busyPerm, setBusyPerm] = useState(false);
+  const [busyMemberId, setBusyMemberId] = useState<number | null>(null);
+  const [busyPresetKey, setBusyPresetKey] = useState<string | null>(null);
+  const [modalFeedback, setModalFeedback] = useState<{ tone: "success" | "error"; text: string } | null>(null);
 
   // Simplified Add Family Member Modal (3 decisions + collapsed Customize)
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -415,6 +562,37 @@ function FamilyCareContent() {
       void loadAudit(token, primaryCircle.id, auditCategory);
     }
   }, [token, view, primaryCircle?.id, auditCategory, loadAudit]);
+
+  useEffect(() => {
+    if (!openMenuKey) return;
+    function handleOutsideClick(event: MouseEvent) {
+      if (openMenuRef.current && !openMenuRef.current.contains(event.target as Node)) {
+        setOpenMenuKey(null);
+      }
+    }
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpenMenuKey(null);
+    }
+    document.addEventListener("mousedown", handleOutsideClick);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [openMenuKey]);
+
+  function openPrivacyModal(conn: UnifiedConnection, expandFineTune = false) {
+    const my = conn.my_grant_to_them;
+    if (!my) return;
+    const summary = getGrantPrivacySummary(my);
+    const detectedDuration = guessDurationFromExpiry(summary.earliestExpiry);
+    setOpenMenuKey(null);
+    setModalFeedback(null);
+    setShowFineTune(expandFineTune || summary.preset === "custom");
+    setPrivacyDuration(detectedDuration);
+    setSavedPrivacyDuration(detectedDuration);
+    setPrivacyConnKey(conn.connection_key);
+  }
 
   function flash(msg: string) {
     setNotice(msg);
@@ -555,34 +733,107 @@ function FamilyCareContent() {
     }
   }
 
-  function durationToDays(): number | null {
-    if (privacyDuration === "1") return 1;
-    if (privacyDuration === "7") return 7;
-    if (privacyDuration === "30") return 30;
+  function durationToDays(value = privacyDuration): number | null {
+    if (value === "1") return 1;
+    if (value === "7") return 7;
+    if (value === "30") return 30;
     return null;
   }
 
-  async function handlePreset(my: OutgoingGrant, preset: PresetKey) {
+  async function handlePreset(
+    my: OutgoingGrant,
+    preset: PresetKey,
+    options?: { overrideDuration?: string; insideModal?: boolean }
+  ) {
     if (!token) return;
+    const durationVal = options?.overrideDuration ?? (options?.insideModal ? privacyDuration : "ongoing");
+    const days = preset === "pause_all" ? null : durationToDays(durationVal);
     setBusyPerm(true);
+    setBusyMemberId(my.id);
+    setBusyPresetKey(`${my.id}:${preset}`);
+    if (options?.insideModal) setModalFeedback(null);
+    setError("");
     try {
       await apiJson(`/family-care/circles/${my.circle_id}/members/${my.id}/apply-preset/`, {
         method: "POST",
         token,
-        body: { preset, expires_in_days: preset === "pause_all" ? null : durationToDays() }
+        body: { preset, expires_in_days: days }
       });
       await loadAll(token);
-      flash(preset === "pause_all" ? `Paused sharing with ${my.display_name}.` : "Privacy updated.");
+      if (options?.insideModal) {
+        setSavedPrivacyDuration(preset === "pause_all" ? "ongoing" : durationVal);
+        if (preset === "pause_all") setPrivacyDuration("ongoing");
+      }
+      const presetLabel = PRIVACY_PRESET_OPTIONS.find((o) => o.key === preset)?.label ?? preset;
+      const msg =
+        preset === "pause_all"
+          ? `Paused sharing with ${my.display_name}.`
+          : `${my.display_name} set to ${presetLabel}${days ? ` for ${days === 1 ? "24 hours" : `${days} days`}` : " (ongoing)"}.`;
+      if (options?.insideModal) {
+        setModalFeedback({ tone: "success", text: msg });
+      }
+      flash(msg);
     } catch (err) {
-      setError(extractApiError(err, "Could not update privacy."));
+      const msg = extractApiError(err, "Could not update privacy.");
+      if (options?.insideModal) {
+        setModalFeedback({ tone: "error", text: msg });
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusyPerm(false);
+      setBusyMemberId(null);
+      setBusyPresetKey(null);
+    }
+  }
+
+  async function handleApplyDuration(my: OutgoingGrant) {
+    if (!token) return;
+    const summary = getGrantPrivacySummary(my);
+    if (summary.isPaused) return;
+    const days = durationToDays(privacyDuration);
+    setBusyPerm(true);
+    setBusyMemberId(my.id);
+    setModalFeedback(null);
+    try {
+      if (summary.preset !== "custom" && summary.preset !== "pause_all") {
+        await apiJson(`/family-care/circles/${my.circle_id}/members/${my.id}/apply-preset/`, {
+          method: "POST",
+          token,
+          body: { preset: summary.preset, expires_in_days: days }
+        });
+      } else {
+        await Promise.all(
+          summary.activeKeys.map((perm) =>
+            apiJson(`/family-care/circles/${my.circle_id}/members/${my.id}/permissions/`, {
+              method: "POST",
+              token,
+              body: { permission: perm, is_allowed: true, expires_in_days: days }
+            })
+          )
+        );
+      }
+      await loadAll(token);
+      setSavedPrivacyDuration(privacyDuration);
+      setModalFeedback({
+        tone: "success",
+        text: days
+          ? `Access duration updated to ${days === 1 ? "24 hours" : `${days} days`}.`
+          : "Access duration set to ongoing."
+      });
+    } catch (err) {
+      setModalFeedback({ tone: "error", text: extractApiError(err, "Could not update duration.") });
+    } finally {
+      setBusyPerm(false);
+      setBusyMemberId(null);
     }
   }
 
   async function handleToggle(my: OutgoingGrant, permission: PermissionKey, next: boolean) {
     if (!token) return;
     setBusyPerm(true);
+    setBusyMemberId(my.id);
+    setModalFeedback(null);
     try {
       await apiJson(`/family-care/circles/${my.circle_id}/members/${my.id}/permissions/`, {
         method: "POST",
@@ -590,10 +841,16 @@ function FamilyCareContent() {
         body: { permission, is_allowed: next, expires_in_days: next ? durationToDays() : null }
       });
       await loadAll(token);
+      const label = PERMISSION_META.find((p) => p.key === permission)?.label ?? permission;
+      setModalFeedback({
+        tone: "success",
+        text: `${label} ${next ? "enabled" : "turned off"} for ${my.display_name}.`
+      });
     } catch (err) {
-      setError(extractApiError(err, "Could not update toggle."));
+      setModalFeedback({ tone: "error", text: extractApiError(err, "Could not update toggle.") });
     } finally {
       setBusyPerm(false);
+      setBusyMemberId(null);
     }
   }
 
@@ -1109,6 +1366,9 @@ function FamilyCareContent() {
   const visibleConnections = connections.filter(
     (c) => c.their_grant_to_me || c.my_grant_to_them?.status !== "revoked"
   );
+  const outgoingConnections = visibleConnections.filter(
+    (c) => c.my_grant_to_them && c.my_grant_to_them.status !== "revoked"
+  );
   const removedConnections = connections.filter(
     (c) => !c.their_grant_to_me && c.my_grant_to_them?.status === "revoked"
   );
@@ -1223,6 +1483,7 @@ function FamilyCareContent() {
             const clickable = Boolean(theirs);
             const menuIsOpen = openMenuKey === conn.connection_key;
             const fullInviteUrl = my?.invite_path ? `${origin}${my.invite_path}` : "";
+            const privacySummary = my && my.status !== "revoked" ? getGrantPrivacySummary(my) : null;
 
             const tagText =
               conn.direction === "mutual"
@@ -1236,14 +1497,15 @@ function FamilyCareContent() {
             return (
               <div
                 key={conn.connection_key}
-                className="relative flex items-center justify-between gap-3 rounded-3xl border border-slate-200/80 bg-white p-4 shadow-sm transition hover:border-slate-300"
+                ref={menuIsOpen ? openMenuRef : undefined}
+                className="relative flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-slate-200/80 bg-white p-4 shadow-sm transition hover:border-slate-300"
               >
                 <button
                   type="button"
                   disabled={!clickable}
                   onClick={() => theirs && setOpenMembershipId(theirs.membership_id)}
                   className={cn(
-                    "flex min-w-0 flex-1 items-center gap-3.5 text-left",
+                    "flex min-w-[200px] flex-1 items-center gap-3.5 text-left",
                     clickable ? "cursor-pointer" : "cursor-default"
                   )}
                 >
@@ -1274,6 +1536,17 @@ function FamilyCareContent() {
                       >
                         {tagText}
                       </span>
+                      {privacySummary ? (
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                            privacySummary.badgeClass
+                          )}
+                        >
+                          <span className={cn("h-1.5 w-1.5 rounded-full", privacySummary.dotClass)} aria-hidden />
+                          {privacySummary.label}
+                        </span>
+                      ) : null}
                     </div>
                     <p
                       className={cn(
@@ -1286,15 +1559,46 @@ function FamilyCareContent() {
                   </div>
                 </button>
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-2">
+                  {conn.direction === "incoming" && theirs ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareBackPreset("full_family");
+                        setShareBackTarget({ membershipId: theirs.membership_id, name: conn.other_name });
+                      }}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100"
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden />
+                      Share back
+                    </button>
+                  ) : null}
+                  {my && my.status !== "revoked" ? (
+                    <button
+                      type="button"
+                      onClick={() => openPrivacyModal(conn)}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 transition hover:border-claro-blue/50 hover:bg-blue-50 hover:text-claro-blue"
+                    >
+                      <Lock className="h-3.5 w-3.5" aria-hidden />
+                      Privacy
+                    </button>
+                  ) : null}
                   {clickable ? (
-                    <ChevronRight className="h-4 w-4 text-slate-400" aria-hidden />
+                    <button
+                      type="button"
+                      onClick={() => theirs && setOpenMembershipId(theirs.membership_id)}
+                      aria-label={`Open ${conn.other_name}'s health space`}
+                      className="grid h-9 w-9 place-items-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <ChevronRight className="h-4 w-4" aria-hidden />
+                    </button>
                   ) : null}
                   <button
                     type="button"
                     onClick={() => setOpenMenuKey(menuIsOpen ? null : conn.connection_key)}
                     className="grid h-9 w-9 place-items-center rounded-xl text-slate-500 hover:bg-slate-100"
-                    aria-label={`Options for ${conn.other_name}`}
+                    aria-label={`More options for ${conn.other_name}`}
+                    aria-expanded={menuIsOpen}
                   >
                     <MoreHorizontal className="h-4 w-4" aria-hidden />
                   </button>
@@ -1303,33 +1607,14 @@ function FamilyCareContent() {
                 {/* Quiet ⋯ Action Menu */}
                 {menuIsOpen ? (
                   <div className="absolute right-4 top-16 z-20 w-52 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lg">
-                    {conn.direction === "incoming" && theirs ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpenMenuKey(null);
-                          setShareBackPreset("full_family");
-                          setShareBackTarget({ membershipId: theirs.membership_id, name: conn.other_name });
-                        }}
-                        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-emerald-700 hover:bg-emerald-50"
-                      >
-                        <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden />
-                        Share my health back
-                      </button>
-                    ) : null}
                     {my && my.status !== "revoked" ? (
                       <button
                         type="button"
-                        onClick={() => {
-                          setOpenMenuKey(null);
-                          setShowFineTune(false);
-                          setPrivacyDuration("ongoing");
-                          setPrivacyConnKey(conn.connection_key);
-                        }}
+                        onClick={() => openPrivacyModal(conn, true)}
                         className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50"
                       >
-                        <Lock className="h-3.5 w-3.5" aria-hidden />
-                        Privacy & sharing
+                        <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden />
+                        Customize areas
                       </button>
                     ) : null}
                     {my && my.status === "invited" && fullInviteUrl && !my.invitation_expired ? (
@@ -1394,6 +1679,158 @@ function FamilyCareContent() {
           </button>
         </div>
       )}
+
+      {/* FRONT-AND-CENTER PRIVACY & SHARING SECTION */}
+      <section
+        id="privacy-sharing"
+        className="rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:p-6"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-blue-50 text-claro-blue">
+              <ShieldCheck className="h-5 w-5" aria-hidden />
+            </span>
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Privacy &amp; Sharing</h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Choose exactly who can see your health. Changes apply immediately.
+              </p>
+            </div>
+          </div>
+          {primaryCircle ? (
+            <button
+              type="button"
+              onClick={() => setView("history")}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+            >
+              <History className="h-3.5 w-3.5" aria-hidden />
+              Access history
+            </button>
+          ) : null}
+        </div>
+
+        {outgoingConnections.length ? (
+          <div className="mt-5 space-y-3">
+            {outgoingConnections.map((conn) => {
+              const my = conn.my_grant_to_them!;
+              const summary = getGrantPrivacySummary(my);
+              const isRowBusy = busyMemberId === my.id;
+              return (
+                <div
+                  key={`privacy-${conn.connection_key}`}
+                  className="rounded-2xl border border-slate-200/80 bg-slate-50/55 p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-xs font-bold text-slate-700 ring-1 ring-slate-200">
+                        {initials(conn.other_name)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="truncate text-sm font-semibold text-slate-900">
+                            {conn.other_name}
+                          </p>
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold",
+                              summary.badgeClass
+                            )}
+                          >
+                            <span className={cn("h-1.5 w-1.5 rounded-full", summary.dotClass)} aria-hidden />
+                            {summary.label}
+                            {!summary.isPaused ? ` · ${summary.count}/${summary.total}` : ""}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500">
+                          <span>{my.status === "invited" ? "Invite pending" : "Active member"}</span>
+                          <span>·</span>
+                          <span>
+                            {summary.isPaused
+                              ? "Cannot view records"
+                              : summary.earliestExpiry
+                                ? `Expires ${formatDateTime(summary.earliestExpiry)}`
+                                : "Ongoing"}
+                          </span>
+                          {my.last_viewed_at ? (
+                            <>
+                              <span>·</span>
+                              <span>Last viewed {formatDateTime(my.last_viewed_at)}</span>
+                            </>
+                          ) : null}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openPrivacyModal(conn, true)}
+                      className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-claro-blue/50 hover:text-claro-blue"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden />
+                      Customize
+                    </button>
+                  </div>
+
+                  {/* Direct 1-click access level selector with unmistakable active state */}
+                  <div
+                    className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"
+                    role="radiogroup"
+                    aria-label={`Access level for ${conn.other_name}`}
+                  >
+                    {PRIVACY_PRESET_OPTIONS.map((opt) => {
+                      const isSelected = summary.preset === opt.key;
+                      const isClicking = busyPresetKey === `${my.id}:${opt.key}`;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected}
+                          disabled={isRowBusy || isSelected}
+                          onClick={() => void handlePreset(my, opt.key)}
+                          className={cn(
+                            "inline-flex min-h-9 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition",
+                            isSelected
+                              ? opt.activePillClass
+                              : opt.key === "pause_all"
+                                ? "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
+                                : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-100",
+                            isRowBusy && !isClicking && "opacity-60"
+                          )}
+                        >
+                          {isClicking ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                          ) : isSelected ? (
+                            <Check className="h-3.5 w-3.5" aria-hidden />
+                          ) : opt.key === "pause_all" ? (
+                            <PauseCircle className="h-3.5 w-3.5" aria-hidden />
+                          ) : null}
+                          <span>{opt.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {summary.preset === "custom" || summary.preset === "doctor_visit" ? (
+                    <p className="mt-2 text-[11px] font-medium text-indigo-700">
+                      Currently using a {summary.label.toLowerCase()} mix ({summary.count} of {summary.total} areas shared). Pick a level above or click Customize to adjust individual areas.
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="mt-4 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-5 text-center">
+            <p className="text-sm font-medium text-slate-700">
+              Nobody currently has access to your health data.
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              Add a family member or share back from an existing connection to manage their permissions here.
+            </p>
+          </div>
+        )}
+      </section>
 
       {/* QUIET UTILITY STRIP (Replaces 2 Extra Top Tabs!) */}
       <section className="grid gap-3 pt-2 sm:grid-cols-2">
@@ -1584,59 +2021,162 @@ function FamilyCareContent() {
         </form>
       </Modal>
 
-      {/* CENTERED PRIVACY MODAL (No tall right-side drawer!) */}
+      {/* CENTERED PRIVACY MODAL */}
       <Modal
+        size="lg"
         title={`Privacy for ${privacyConnection?.other_name ?? ""}`}
         open={Boolean(privacyConnection?.my_grant_to_them)}
-        onClose={() => setPrivacyConnKey(null)}
+        onClose={() => {
+          setPrivacyConnKey(null);
+          setModalFeedback(null);
+        }}
       >
         {privacyConnection?.my_grant_to_them ? (() => {
           const my = privacyConnection.my_grant_to_them;
           const grantMap = new Map(my.permission_grants.map((g) => [g.permission, g]));
+          const summary = getGrantPrivacySummary(my);
+          const durationDirty = !summary.isPaused && privacyDuration !== savedPrivacyDuration;
+          const now = Date.now();
           return (
-            <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
-              <div className="space-y-2">
+            <div className="max-h-[74vh] space-y-5 overflow-y-auto pr-1">
+              {/* Active Status Summary Banner */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 bg-slate-50 px-4 py-3">
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="text-slate-600">Currently selected:</span>
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold",
+                      summary.badgeClass
+                    )}
+                  >
+                    <span className={cn("h-1.5 w-1.5 rounded-full", summary.dotClass)} aria-hidden />
+                    {summary.label}
+                  </span>
+                </div>
+                <span className="text-xs font-medium text-slate-500">
+                  {summary.isPaused
+                    ? "0 of 8 areas shared"
+                    : `${summary.count} of ${summary.total} areas · ${
+                        summary.earliestExpiry ? `Expires ${formatDateTime(summary.earliestExpiry)}` : "Ongoing"
+                      }`}
+                </span>
+              </div>
+
+              {/* Inline feedback INSIDE modal */}
+              {modalFeedback ? (
+                <div
+                  role={modalFeedback.tone === "error" ? "alert" : "status"}
+                  className={cn(
+                    "flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium",
+                    modalFeedback.tone === "error"
+                      ? "border-rose-200 bg-rose-50 text-rose-900"
+                      : "border-emerald-200 bg-emerald-50 text-emerald-900"
+                  )}
+                >
+                  {modalFeedback.tone === "error" ? (
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-claro-rose" aria-hidden />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
+                  )}
+                  <span>{modalFeedback.text}</span>
+                </div>
+              ) : null}
+
+              {/* Radio-style selectable access level cards */}
+              <div className="space-y-2.5">
                 <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
                   Access level
                 </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {[
-                    { key: "full_family" as PresetKey, label: "Full health" },
-                    { key: "caregiver" as PresetKey, label: "Basic care" },
-                    { key: "emergency_only" as PresetKey, label: "Emergency" },
-                    { key: "pause_all" as PresetKey, label: "Paused" }
-                  ].map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      disabled={busyPerm}
-                      onClick={() => void handlePreset(my, opt.key)}
-                      className={cn(
-                        "min-h-10 rounded-xl border text-xs font-semibold transition",
-                        opt.key === "pause_all"
-                          ? "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
-                          : "border-slate-200 bg-white text-slate-800 hover:border-claro-blue hover:bg-blue-50"
-                      )}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <div
+                  className="grid gap-2.5 sm:grid-cols-2"
+                  role="radiogroup"
+                  aria-label={`Select access level for ${privacyConnection.other_name}`}
+                >
+                  {PRIVACY_PRESET_OPTIONS.map((opt) => {
+                    const isSelected = summary.preset === opt.key;
+                    const isClicking = busyPresetKey === `${my.id}:${opt.key}`;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        disabled={busyPerm}
+                        onClick={() => void handlePreset(my, opt.key, { insideModal: true })}
+                        className={cn(
+                          "flex flex-col items-start gap-1 rounded-2xl border p-3.5 text-left transition",
+                          isSelected
+                            ? opt.activeCardClass
+                            : opt.key === "pause_all"
+                              ? "border-rose-200 bg-white text-rose-800 hover:bg-rose-50/70"
+                              : "border-slate-200 bg-white text-slate-800 hover:border-slate-300 hover:bg-slate-50",
+                          busyPerm && !isClicking && "opacity-70"
+                        )}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span className="text-sm font-semibold">{opt.label}</span>
+                          {isClicking ? (
+                            <Loader2 className="h-4 w-4 animate-spin text-slate-500" aria-hidden />
+                          ) : isSelected ? (
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide",
+                                opt.checkBgClass
+                              )}
+                            >
+                              <Check className="h-3 w-3" aria-hidden />
+                              Selected
+                            </span>
+                          ) : (
+                            <span className="h-4 w-4 rounded-full border border-slate-300 bg-white" aria-hidden />
+                          )}
+                        </div>
+                        <span className="text-xs leading-5 opacity-80">{opt.desc}</span>
+                      </button>
+                    );
+                  })}
                 </div>
+                {summary.preset === "custom" || summary.preset === "doctor_visit" ? (
+                  <p className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900">
+                    <strong>{summary.label} selection active</strong> ({summary.count} of {summary.total} areas enabled). Choose a preset above to switch, or adjust individual toggles below.
+                  </p>
+                ) : null}
               </div>
 
-              <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Duration
-                <select
-                  value={privacyDuration}
-                  onChange={(e) => setPrivacyDuration(e.target.value)}
-                  className="mt-2 min-h-10 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-800"
-                >
-                  <option value="ongoing">Ongoing (until I change it)</option>
-                  <option value="1">24 hours</option>
-                  <option value="7">7 days</option>
-                  <option value="30">30 days</option>
-                </select>
-              </label>
+              {/* Duration selector with explicit Apply action */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Duration
+                </label>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <select
+                    value={privacyDuration}
+                    disabled={busyPerm}
+                    onChange={(e) => setPrivacyDuration(e.target.value)}
+                    className="min-h-10 flex-1 rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-800 focus:border-claro-blue focus:outline-none"
+                  >
+                    <option value="ongoing">Ongoing (until I change it)</option>
+                    <option value="1">24 hours</option>
+                    <option value="7">7 days</option>
+                    <option value="30">30 days</option>
+                  </select>
+                  {durationDirty ? (
+                    <button
+                      type="button"
+                      disabled={busyPerm}
+                      onClick={() => void handleApplyDuration(my)}
+                      className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-xl bg-claro-blue px-4 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-60"
+                    >
+                      Apply duration
+                    </button>
+                  ) : null}
+                </div>
+                {summary.isPaused ? (
+                  <p className="text-[11px] text-slate-500">
+                    Access is currently paused. This duration will be used when you re-enable access.
+                  </p>
+                ) : null}
+              </div>
 
               {my.last_viewed_at ? (
                 <p className="flex items-center gap-1.5 text-xs text-slate-500">
@@ -1645,19 +2185,23 @@ function FamilyCareContent() {
                 </p>
               ) : null}
 
-              <div className="border-t border-slate-100 pt-3">
+              {/* Individual Areas Fine-Tuning */}
+              <div className="border-t border-slate-100 pt-4">
                 <button
                   type="button"
                   onClick={() => setShowFineTune((v) => !v)}
-                  className="text-xs font-semibold text-claro-blue hover:underline"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-claro-blue hover:underline"
                 >
-                  {showFineTune ? "Hide individual areas ⌄" : "Fine-tune individual areas ›"}
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden />
+                  {showFineTune
+                    ? `Hide individual areas (${summary.count}/${summary.total} on)`
+                    : `Fine-tune individual areas (${summary.count}/${summary.total} on)`}
                 </button>
                 {showFineTune ? (
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
                     {PERMISSION_META.map((perm) => {
                       const g = grantMap.get(perm.key);
-                      const expired = g?.expires_at && new Date(g.expires_at) <= new Date();
+                      const expired = g?.expires_at && new Date(g.expires_at).getTime() <= now;
                       const on = Boolean(g?.is_allowed && !expired);
                       return (
                         <button
@@ -1665,9 +2209,16 @@ function FamilyCareContent() {
                           type="button"
                           disabled={busyPerm}
                           onClick={() => void handleToggle(my, perm.key, !on)}
-                          className="flex w-full items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-left"
+                          className={cn(
+                            "flex w-full items-center justify-between rounded-xl border px-3 py-2.5 text-left transition",
+                            on
+                              ? "border-emerald-200 bg-emerald-50/60"
+                              : "border-slate-200 bg-white hover:bg-slate-50"
+                          )}
                         >
-                          <span className="text-xs font-semibold text-slate-800">{perm.label}</span>
+                          <span className={cn("text-xs font-semibold", on ? "text-emerald-900" : "text-slate-700")}>
+                            {perm.label}
+                          </span>
                           <span
                             className={cn(
                               "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition",
@@ -1688,14 +2239,19 @@ function FamilyCareContent() {
                 ) : null}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setRemoveTarget(my)}
-                className="flex w-full min-h-10 items-center justify-center gap-1.5 rounded-xl border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-50"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                Remove {privacyConnection.other_name}
-              </button>
+              <div className="border-t border-slate-100 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setRemoveTarget(my)}
+                  className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                  Remove {privacyConnection.other_name}
+                </button>
+                <p className="mt-1.5 text-center text-[11px] text-slate-400">
+                  Use &ldquo;Paused&rdquo; above to temporarily pause access without removing them.
+                </p>
+              </div>
             </div>
           );
         })() : null}

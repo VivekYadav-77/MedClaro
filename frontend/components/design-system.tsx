@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -292,25 +292,54 @@ export function Modal({
   title,
   open,
   onClose,
+  size = "md",
   children
 }: {
   title: string;
   open: boolean;
   onClose: () => void;
+  size?: "md" | "lg";
   children: ReactNode;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/40 p-4" role="dialog" aria-modal="true" aria-label={title}>
-      <div className="w-full max-w-lg rounded-md bg-white shadow-xl">
-        <div className="flex min-h-16 items-center justify-between border-b border-claro-border px-5">
+    <div
+      className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-slate-950/45 p-4 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className={cn(
+          "my-auto w-full overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl",
+          size === "lg" ? "max-w-xl" : "max-w-lg"
+        )}
+      >
+        <div className="flex min-h-16 items-center justify-between border-b border-slate-100 px-5 sm:px-6">
           <h2 className="text-lg font-semibold text-claro-ink">{title}</h2>
-          <button className="grid h-11 w-11 place-items-center rounded-md text-slate-700 hover:bg-slate-100" type="button" onClick={onClose} aria-label="Close modal">
+          <button
+            className="grid h-10 w-10 place-items-center rounded-xl text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+          >
             <X className="h-5 w-5" aria-hidden />
           </button>
         </div>
-        <div className="p-5">{children}</div>
+        <div className="p-5 sm:p-6">{children}</div>
       </div>
     </div>
   );
