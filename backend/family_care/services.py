@@ -1722,6 +1722,42 @@ def create_emergency_share(
 def build_emergency_profile(owner) -> dict:
     profile = getattr(owner, "health_profile", None)
     active_meds, _, _ = _categorize_medications(owner)
+    insurance_items: list[dict] = []
+    doctor_contacts: list[dict] = []
+    try:
+        from future_modules.models import Appointment, InsurancePolicy
+
+        insurance_items = [
+            {
+                "provider_name": p.provider_name,
+                "policy_number": p.policy_number,
+                "coverage_type": p.coverage_type,
+                "emergency_claim_phone": p.emergency_claim_phone,
+                "valid_until": p.valid_until.isoformat() if p.valid_until else None,
+            }
+            for p in InsurancePolicy.objects.filter(owner=owner, share_in_emergency=True)[:5]
+        ]
+        seen_doctors: set[tuple[str, str]] = set()
+        for appt in Appointment.objects.filter(owner=owner, share_in_emergency=True).order_by("-appointment_at")[:10]:
+            name = (appt.doctor_name or appt.clinic or appt.title).strip()
+            phone = (appt.doctor_phone or "").strip()
+            key = (name.lower(), phone.lower())
+            if not name or key in seen_doctors:
+                continue
+            seen_doctors.add(key)
+            doctor_contacts.append(
+                {
+                    "doctor_name": name,
+                    "specialty": appt.specialty,
+                    "clinic": appt.clinic,
+                    "phone": phone,
+                }
+            )
+            if len(doctor_contacts) >= 5:
+                break
+    except Exception:
+        pass
+
     return {
         "patient_name": _display_name_for_user(owner),
         "age": profile.age if profile else None,
@@ -1742,10 +1778,11 @@ def build_emergency_profile(owner) -> dict:
             "emergency_contacts",
             ["name", "relation", "phone", "email", "is_primary"],
         ),
-        "insurance": [],
-        "doctor_contacts": [],
+        "insurance": insurance_items,
+        "doctor_contacts": doctor_contacts,
         "safety_notes": [
             "Emergency profile is limited to critical information.",
+            "Only insurance policies and doctor contacts you explicitly opted in are shown.",
             "Access tokens expire and can be revoked by the owner.",
         ],
     }

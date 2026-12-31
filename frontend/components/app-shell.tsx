@@ -17,6 +17,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Stethoscope,
   TestTube2,
   Type,
   UserCog,
@@ -45,6 +46,7 @@ type NavItem = {
 
 const primaryNavItems: NavItem[] = [
   { href: "/hub", label: "Health Hub", shortLabel: "Hub", icon: Home },
+  { href: "/care", label: "Care Center", shortLabel: "Care", icon: Stethoscope },
   { href: "/profile", label: "Profile", icon: HeartPulse },
   { href: "/documents", label: "Medical Vault", shortLabel: "Vault", icon: FileText },
   { href: "/reports", label: "Report Insights", shortLabel: "Reports", icon: FileText },

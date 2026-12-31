@@ -11,8 +11,13 @@ class MedicalDocument(models.Model):
         LAB_REPORT = "lab_report", "Lab report"
         PRESCRIPTION = "prescription", "Prescription"
         SCAN = "scan", "Scan or imaging"
+        MRI = "mri", "MRI scan"
+        CT = "ct", "CT scan"
         INSURANCE = "insurance", "Insurance"
+        INSURANCE_DOCUMENT = "insurance_document", "Insurance document"
+        VACCINATION_CERTIFICATE = "vaccination_certificate", "Vaccination certificate"
         INVOICE = "invoice", "Invoice"
+        BILL = "bill", "Medical bill"
         OTHER = "other", "Other"
 
     class ProcessingStatus(models.TextChoices):

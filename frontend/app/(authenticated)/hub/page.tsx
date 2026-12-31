@@ -92,6 +92,13 @@ type Dashboard = {
   upcoming_reminders: Reminder[];
   alerts: HubAlert[];
   timeline: TimelineItem[];
+  care_overview?: {
+    due_vaccines?: Array<{ id: number; vaccine_name: string; next_due_on: string | null; is_overdue: boolean }>;
+    upcoming_appointments?: Array<{ id: number; title: string; doctor_name: string; appointment_at: string }>;
+    insurance_count?: number;
+    wearable_avg_steps?: number | null;
+    recommended_education?: Array<{ id: number; title: string; content_type: string; reading_minutes: number; reason: string }>;
+  };
   family_updates?: Array<{
     kind: string;
     title: string;
@@ -472,6 +479,77 @@ export default function HubPage() {
               onClick={() => router.push("/trends")}
             />
           </div>
+
+          {/* Care Center & Preventive Snapshot */}
+          {dashboard?.care_overview ? (
+            <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CalendarDays className="h-4 w-4 text-claro-blue" aria-hidden />
+                  <h2 className="text-sm font-semibold text-claro-ink">Preventive Care &amp; Upcoming</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => router.push("/care")}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-claro-blue hover:underline"
+                >
+                  Open Care Center
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden />
+                </button>
+              </div>
+              <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={() => router.push("/care?tab=appointments")}
+                  className="rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2.5 text-left transition hover:bg-blue-50/50"
+                >
+                  <p className="text-[11px] font-medium text-slate-500">Next appointment</p>
+                  <p className="mt-0.5 truncate text-xs font-semibold text-claro-ink">
+                    {dashboard.care_overview.upcoming_appointments?.[0]?.title ?? "None scheduled"}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => router.push("/care?tab=vaccinations")}
+                  className="rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2.5 text-left transition hover:bg-emerald-50/50"
+                >
+                  <p className="text-[11px] font-medium text-slate-500">Vaccines due (30d)</p>
+                  <p className="mt-0.5 truncate text-xs font-semibold text-claro-ink">
+                    {dashboard.care_overview.due_vaccines?.length
+                      ? `${dashboard.care_overview.due_vaccines.length} due (${dashboard.care_overview.due_vaccines[0].vaccine_name})`
+                      : "Up to date"}
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => router.push("/care?tab=integrations")}
+                  className="rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2.5 text-left transition hover:bg-indigo-50/50"
+                >
+                  <p className="text-[11px] font-medium text-slate-500">Avg steps (7d)</p>
+                  <p className="mt-0.5 truncate text-xs font-semibold text-claro-ink">
+                    {dashboard.care_overview.wearable_avg_steps != null
+                      ? dashboard.care_overview.wearable_avg_steps.toLocaleString()
+                      : "Log or import CSV"}
+                  </p>
+                </button>
+              </div>
+              {dashboard.care_overview.recommended_education?.[0] ? (
+                <button
+                  type="button"
+                  onClick={() => router.push("/care?tab=education")}
+                  className="mt-2.5 flex w-full items-center justify-between gap-2 rounded-xl bg-blue-50/60 px-3 py-2 text-left text-xs transition hover:bg-blue-100/70"
+                >
+                  <span className="truncate font-medium text-slate-700">
+                    <strong className="text-claro-blue">For you:</strong>{" "}
+                    {dashboard.care_overview.recommended_education[0].title}
+                  </span>
+                  <span className="shrink-0 text-[11px] font-semibold text-claro-blue">
+                    {dashboard.care_overview.recommended_education[0].reading_minutes} min →
+                  </span>
+                </button>
+              ) : null}
+            </section>
+          ) : null}
 
           {/* Single Compact Bento Row (Internal Scroll — Keeps Page Short!) */}
           <div className="grid gap-4 lg:grid-cols-2">

@@ -114,6 +114,21 @@ class MedicalDocumentUploadSerializer(serializers.ModelSerializer):
             return "report_analysis"
         if document_type == MedicalDocument.DocumentType.PRESCRIPTION:
             return "prescription_analysis"
+        if document_type == MedicalDocument.DocumentType.VACCINATION_CERTIFICATE:
+            return "vaccination_tracker"
+        if document_type in {
+            MedicalDocument.DocumentType.INSURANCE,
+            MedicalDocument.DocumentType.INSURANCE_DOCUMENT,
+            MedicalDocument.DocumentType.INVOICE,
+            MedicalDocument.DocumentType.BILL,
+        }:
+            return "insurance_folder"
+        if document_type in {
+            MedicalDocument.DocumentType.MRI,
+            MedicalDocument.DocumentType.CT,
+            MedicalDocument.DocumentType.SCAN,
+        }:
+            return "imaging_review"
         return "medical_vault_review"
 
 

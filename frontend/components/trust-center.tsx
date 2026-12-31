@@ -179,6 +179,10 @@ const DATA_CATEGORIES = [
     items: "Symptom logs, journal entries, lifestyle plans, doctor summaries, and questions you ask the AI Health Assistant."
   },
   {
+    title: "Care Center & preventive records",
+    items: "Vaccinations, doctor appointments, insurance policy metadata, second-opinion packets, optional women's health entries, child growth profiles, wearable daily summaries, and partner consent records."
+  },
+  {
     title: "Sharing & accessibility settings",
     items: "Family care memberships, permission grants, invitation records, emergency QR cards, access history logs, language, text size, contrast, and voice preferences."
   }
@@ -692,7 +696,7 @@ function PrivacyContent() {
               <h3 className="text-sm font-semibold text-claro-ink">Emergency QR cards</h3>
             </div>
             <p className="mt-2 text-sm leading-6 text-slate-600">
-              Emergency cards are intentionally link-accessible without sign-in so first responders can scan them quickly. They expose <strong>only</strong> critical details — blood group, allergies, active medicines, and emergency contacts — expire automatically, and can be revoked anytime.
+              Emergency cards are intentionally link-accessible without sign-in so first responders can scan them quickly. They expose <strong>only</strong> critical details — blood group, allergies, active medicines, emergency contacts, plus any insurance policy or doctor contact you <strong>explicitly opt in</strong> — expire automatically, and can be revoked anytime.
             </p>
           </div>
         </div>

@@ -80,12 +80,74 @@ def build_dashboard(owner) -> dict:
         "alerts": alerts,
         "suggestions": suggestions,
         "timeline": timeline,
+        "care_overview": _care_overview(owner),
         "family_updates": _family_updates(owner),
         "empty_states": {
             "family_updates": "Share access with family members in Family Care to see updates here.",
             "symptoms": "Log daily symptoms or journal notes in Daily Health to include them here.",
         },
     }
+
+
+def _care_overview(owner) -> dict:
+    try:
+        from datetime import timedelta
+        from future_modules.models import Appointment, InsurancePolicy, VaccinationRecord
+        from future_modules.services import build_wearable_metric_plan, get_personalized_education
+
+        today = timezone.localdate()
+        now = timezone.now()
+        due_vaccines = list(
+            VaccinationRecord.objects.filter(
+                owner=owner,
+                next_due_on__lte=today + timedelta(days=30),
+            )
+            .exclude(status__in=[VaccinationRecord.Status.COMPLETED, VaccinationRecord.Status.SKIPPED])
+            .order_by("next_due_on")[:3]
+        )
+        upcoming_appts = list(
+            Appointment.objects.filter(
+                owner=owner,
+                status=Appointment.Status.UPCOMING,
+                appointment_at__gte=now - timedelta(hours=1),
+            ).order_by("appointment_at")[:3]
+        )
+        wearable = build_wearable_metric_plan(owner)
+        education = get_personalized_education(owner, only_recommended=True)[:2] or get_personalized_education(owner)[:2]
+        return {
+            "due_vaccines": [
+                {
+                    "id": v.id,
+                    "vaccine_name": v.vaccine_name,
+                    "next_due_on": v.next_due_on.isoformat() if v.next_due_on else None,
+                    "is_overdue": bool(v.next_due_on and v.next_due_on < today),
+                }
+                for v in due_vaccines
+            ],
+            "upcoming_appointments": [
+                {
+                    "id": a.id,
+                    "title": a.title,
+                    "doctor_name": a.doctor_name,
+                    "appointment_at": a.appointment_at.isoformat(),
+                }
+                for a in upcoming_appts
+            ],
+            "insurance_count": InsurancePolicy.objects.filter(owner=owner).count(),
+            "wearable_avg_steps": (wearable.get("weekly_averages") or {}).get("avg_steps"),
+            "recommended_education": [
+                {
+                    "id": item["id"],
+                    "title": item["title"],
+                    "content_type": item["content_type"],
+                    "reading_minutes": item["reading_minutes"],
+                    "reason": (item.get("match_reasons") or [""])[0],
+                }
+                for item in education
+            ],
+        }
+    except Exception:
+        return {}
 
 
 def _family_updates(owner) -> list[dict]:
@@ -337,8 +399,47 @@ def build_assistant_context(owner) -> dict:
             ],
         },
         "family_context": [],
+        "ecosystem_summary": _ecosystem_assistant_summary(owner),
         "assembled_at": timezone.now().isoformat(),
     }
+
+
+def _ecosystem_assistant_summary(owner) -> dict:
+    try:
+        from datetime import timedelta
+        from future_modules.models import Appointment, InsurancePolicy, VaccinationRecord
+        from future_modules.services import build_wearable_metric_plan
+
+        today = timezone.localdate()
+        now = timezone.now()
+        overdue_vaccines = list(
+            VaccinationRecord.objects.filter(
+                owner=owner,
+                next_due_on__lt=today,
+            )
+            .exclude(status__in=[VaccinationRecord.Status.COMPLETED, VaccinationRecord.Status.SKIPPED])
+            .values_list("vaccine_name", flat=True)[:5]
+        )
+        upcoming_appts = list(
+            Appointment.objects.filter(
+                owner=owner,
+                status=Appointment.Status.UPCOMING,
+                appointment_at__gte=now - timedelta(hours=1),
+                appointment_at__lte=now + timedelta(days=30),
+            ).order_by("appointment_at")[:3]
+        )
+        wearable_avgs = (build_wearable_metric_plan(owner).get("weekly_averages") or {})
+        return {
+            "overdue_vaccines": overdue_vaccines,
+            "upcoming_appointments": [
+                {"title": a.title, "doctor_name": a.doctor_name, "date": a.appointment_at.date().isoformat()}
+                for a in upcoming_appts
+            ],
+            "insurance_policies_saved": InsurancePolicy.objects.filter(owner=owner).count(),
+            "wearable_7d_averages": wearable_avgs,
+        }
+    except Exception:
+        return {}
 
 
 def create_assistant_turn(owner, message: str, conversation_id: int | None = None) -> AssistantConversation:
@@ -416,6 +517,7 @@ def _generate_assistant_response(
         "biomarker_trends": context.get("biomarker_trends", []),
         "prescription_warnings": context.get("prescription_warnings", []),
         "recent_journal": (context.get("symptoms_and_journal") or {}).get("recent_journal", []),
+        "ecosystem_summary": context.get("ecosystem_summary", {}),
     }
 
     prompt = (

@@ -64,6 +64,19 @@ export type EmergencyProfile = {
     email?: string;
     is_primary?: boolean;
   }>;
+  insurance?: Array<{
+    provider_name: string;
+    policy_number: string;
+    coverage_type?: string;
+    emergency_claim_phone?: string;
+    valid_until?: string | null;
+  }>;
+  doctor_contacts?: Array<{
+    doctor_name: string;
+    specialty?: string;
+    clinic?: string;
+    phone?: string;
+  }>;
 };
 
 type BiomarkerItem = {

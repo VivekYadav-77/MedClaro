@@ -57,8 +57,13 @@ const DOCUMENT_TYPES = [
   { value: "lab_report", label: "Lab report", short: "Lab reports", icon: FileText, color: "bg-blue-50 text-claro-blue" },
   { value: "prescription", label: "Prescription", short: "Prescriptions", icon: Pill, color: "bg-teal-50 text-teal-700" },
   { value: "scan", label: "Scan / imaging", short: "Scans", icon: ScanLine, color: "bg-indigo-50 text-indigo-700" },
+  { value: "mri", label: "MRI scan", short: "MRI", icon: ScanLine, color: "bg-indigo-50 text-indigo-700" },
+  { value: "ct", label: "CT scan", short: "CT", icon: ScanLine, color: "bg-violet-50 text-violet-700" },
+  { value: "vaccination_certificate", label: "Vaccination certificate", short: "Vaccines", icon: ShieldCheck, color: "bg-emerald-50 text-emerald-700" },
   { value: "insurance", label: "Insurance", short: "Insurance", icon: ShieldCheck, color: "bg-emerald-50 text-emerald-700" },
+  { value: "insurance_document", label: "Insurance document", short: "Policy docs", icon: ShieldCheck, color: "bg-teal-50 text-teal-700" },
   { value: "invoice", label: "Invoice", short: "Invoices", icon: Receipt, color: "bg-amber-50 text-amber-700" },
+  { value: "bill", label: "Medical bill", short: "Bills", icon: Receipt, color: "bg-orange-50 text-orange-700" },
   { value: "other", label: "Other", short: "Other", icon: FileCheck2, color: "bg-slate-100 text-slate-600" }
 ] as const;
 

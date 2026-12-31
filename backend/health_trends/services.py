@@ -74,6 +74,89 @@ def refresh_timeline_events(owner) -> list[TimelineEvent]:
             },
         )
         events.append(event)
+    try:
+        from future_modules.models import (
+            Appointment,
+            ChildGrowthMeasurement,
+            InsurancePolicy,
+            SecondOpinionRequest,
+            VaccinationRecord,
+            WearableDailySummary,
+            WomensHealthRecord,
+        )
+        from future_modules.services import sync_timeline_entry, sync_vaccination_timeline, sync_wearable_timeline
+
+        for vac in VaccinationRecord.objects.filter(owner=owner).select_related("child"):
+            sync_vaccination_timeline(vac)
+        for appt in Appointment.objects.filter(owner=owner):
+            sync_timeline_entry(
+                owner,
+                source_type="appointment",
+                source_id=appt.id,
+                event_type=TimelineEvent.EventType.APPOINTMENT,
+                title=f"Appointment: {appt.title}",
+                summary=f"{appt.doctor_name or 'Doctor visit'} ({appt.status}).",
+                event_date=appt.appointment_at.date(),
+                tags=["appointment", appt.status],
+                metadata={"clinic": appt.clinic, "share_in_emergency": appt.share_in_emergency},
+            )
+        for rec in WomensHealthRecord.objects.filter(owner=owner):
+            sync_timeline_entry(
+                owner,
+                source_type="womens_health_record",
+                source_id=rec.id,
+                event_type=TimelineEvent.EventType.WOMENS_HEALTH,
+                title=f"Women's Health: {rec.record_type.replace('_', ' ').title()}",
+                summary=rec.notes[:160] or f"Logged {rec.record_type.replace('_', ' ')} check-in.",
+                event_date=rec.record_date,
+                tags=["womens_health", rec.record_type],
+                metadata={"cycle_day": rec.cycle_day},
+            )
+        for meas in ChildGrowthMeasurement.objects.filter(child__owner=owner).select_related("child"):
+            parts = []
+            if meas.height_cm is not None:
+                parts.append(f"{meas.height_cm} cm")
+            if meas.weight_kg is not None:
+                parts.append(f"{meas.weight_kg} kg")
+            sync_timeline_entry(
+                owner,
+                source_type="child_growth_measurement",
+                source_id=meas.id,
+                event_type=TimelineEvent.EventType.CHILD_GROWTH,
+                title=f"Growth check: {meas.child.child_name}",
+                summary=", ".join(parts) or "Pediatric growth measurement logged.",
+                event_date=meas.measured_on,
+                tags=["child_growth", meas.child.child_name.lower()[:32]],
+                metadata={"child_id": meas.child_id},
+            )
+        for pol in InsurancePolicy.objects.filter(owner=owner):
+            sync_timeline_entry(
+                owner,
+                source_type="insurance_policy",
+                source_id=pol.id,
+                event_type=TimelineEvent.EventType.INSURANCE,
+                title=f"Insurance: {pol.provider_name}",
+                summary=f"{pol.coverage_type or 'Health policy'} · {pol.policy_number}",
+                event_date=pol.valid_from or pol.created_at.date(),
+                tags=["insurance"],
+                metadata={"share_in_emergency": pol.share_in_emergency},
+            )
+        for sec in SecondOpinionRequest.objects.filter(owner=owner):
+            sync_timeline_entry(
+                owner,
+                source_type="second_opinion",
+                source_id=sec.id,
+                event_type=TimelineEvent.EventType.SECOND_OPINION,
+                title=sec.summary_title or "Second-opinion packet",
+                summary=sec.concern[:180],
+                event_date=sec.created_at.date(),
+                tags=["second_opinion", "doctor_prep"],
+                metadata={"ai_generated": sec.ai_generated},
+            )
+        for ws in WearableDailySummary.objects.filter(owner=owner):
+            sync_wearable_timeline(ws)
+    except Exception:
+        pass
     return events
 
 

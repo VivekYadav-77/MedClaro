@@ -12,6 +12,13 @@ class TimelineEvent(models.Model):
         MEDICINE = "medicine", "Medicine"
         DOCTOR_SUMMARY = "doctor_summary", "Doctor summary"
         JOURNAL = "journal", "Journal"
+        VACCINATION = "vaccination", "Vaccination"
+        WOMENS_HEALTH = "womens_health", "Women's health"
+        CHILD_GROWTH = "child_growth", "Child growth"
+        INSURANCE = "insurance", "Insurance"
+        SECOND_OPINION = "second_opinion", "Second opinion"
+        APPOINTMENT = "appointment", "Appointment"
+        WEARABLE = "wearable", "Wearable summary"
 
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,

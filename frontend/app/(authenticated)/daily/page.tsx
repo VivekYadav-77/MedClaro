@@ -26,6 +26,7 @@ import type { LucideIcon } from "lucide-react";
 import { ReadAloudButton, formatLocalDate } from "@/components/analysis-helpers";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
 import { apiGet, apiJson } from "@/lib/api";
+import { futureApi, type WearableStrategy } from "@/lib/future-api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -158,6 +159,7 @@ export default function DailyHealthPage() {
   const [journal, setJournal] = useState<JournalEntry[]>([]);
   const [plans, setPlans] = useState<LifestylePlan[]>([]);
   const [weeklyProgress, setWeeklyProgress] = useState<WeeklyProgress | null>(null);
+  const [wearableAvgs, setWearableAvgs] = useState<WearableStrategy["weekly_averages"] | null>(null);
   const [updatingSymptomId, setUpdatingSymptomId] = useState<number | null>(null);
 
   const [loading, setLoading] = useState(true);
@@ -207,16 +209,18 @@ export default function DailyHealthPage() {
     setLoading(true);
     setErrorMsg("");
     try {
-      const [symptomData, journalData, planData, progressData] = await Promise.all([
+      const [symptomData, journalData, planData, progressData, wearableData] = await Promise.all([
         apiGet<SymptomLog[]>("/daily-health/symptoms/", token),
         apiGet<JournalEntry[]>("/daily-health/journal/", token),
         apiGet<LifestylePlan[]>("/daily-health/plans/", token),
-        apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null)
+        apiGet<WeeklyProgress>("/daily-health/weekly-progress/", token).catch(() => null),
+        token ? futureApi.wearableStrategy(token).catch(() => null) : Promise.resolve(null)
       ]);
       setSymptoms(symptomData);
       setJournal(journalData);
       setPlans(planData);
       setWeeklyProgress(progressData);
+      setWearableAvgs(wearableData?.weekly_averages ?? null);
     } catch {
       setErrorMsg("Could not load your daily health records. Please refresh.");
     } finally {
@@ -453,6 +457,59 @@ export default function DailyHealthPage() {
       {weeklyProgress && weeklyProgress.logged_days_this_week > 0 ? (
         <WeeklyProgressCard progress={weeklyProgress} />
       ) : null}
+
+      {/* Mental Wellness & Wearable Summary Strip */}
+      {journal.length > 0 || wearableAvgs?.avg_steps != null ? (() => {
+        const recentMoods = journal.slice(0, 7).map((j) => j.mood).filter((v): v is number => v !== null);
+        const recentStress = journal.slice(0, 7).map((j) => j.stress).filter((v): v is number => v !== null);
+        const avgMood = recentMoods.length ? (recentMoods.reduce((a, b) => a + b, 0) / recentMoods.length).toFixed(1) : null;
+        const avgStress = recentStress.length ? (recentStress.reduce((a, b) => a + b, 0) / recentStress.length).toFixed(1) : null;
+        const needsGentleSupport = (avgMood !== null && Number(avgMood) <= 3.5) || (avgStress !== null && Number(avgStress) >= 8);
+        return (
+          <section className="mt-5 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Smile className="h-4 w-4 text-claro-mint" aria-hidden />
+                <h2 className="text-sm font-semibold text-claro-ink">Mental Wellness &amp; Activity Snapshot</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => router.push("/care?tab=integrations")}
+                className="text-xs font-semibold text-claro-blue hover:underline"
+              >
+                Log / import wearable data ›
+              </button>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-xl bg-slate-50 px-3 py-2">
+                <p className="text-[11px] text-slate-500">Avg mood</p>
+                <p className="text-sm font-semibold text-claro-ink">{avgMood ? `${avgMood}/10` : "—"}</p>
+              </div>
+              <div className="rounded-xl bg-slate-50 px-3 py-2">
+                <p className="text-[11px] text-slate-500">Avg stress</p>
+                <p className="text-sm font-semibold text-claro-ink">{avgStress ? `${avgStress}/10` : "—"}</p>
+              </div>
+              <div className="rounded-xl bg-slate-50 px-3 py-2">
+                <p className="text-[11px] text-slate-500">Avg steps (7d)</p>
+                <p className="text-sm font-semibold text-claro-ink">
+                  {wearableAvgs?.avg_steps != null ? wearableAvgs.avg_steps.toLocaleString() : "—"}
+                </p>
+              </div>
+              <div className="rounded-xl bg-slate-50 px-3 py-2">
+                <p className="text-[11px] text-slate-500">Avg sleep (7d)</p>
+                <p className="text-sm font-semibold text-claro-ink">
+                  {wearableAvgs?.avg_sleep_hours != null ? `${wearableAvgs.avg_sleep_hours}h` : "—"}
+                </p>
+              </div>
+            </div>
+            {needsGentleSupport ? (
+              <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                Your recent mood/stress logs suggest it&rsquo;s been a heavy week. Consider reaching out to a trusted person or healthcare professional — and seek immediate local support if you ever feel unsafe.
+              </p>
+            ) : null}
+          </section>
+        );
+      })() : null}
 
       {/* Airy 3-Tab Navigation */}
       <nav className="mt-6 flex gap-6 overflow-x-auto border-b border-slate-200 px-1" aria-label="Daily health sections">

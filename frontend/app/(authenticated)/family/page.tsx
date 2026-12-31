@@ -8,6 +8,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowLeftRight,
+  Baby,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -48,6 +49,7 @@ import {
   formatLocalDate
 } from "@/components/analysis-helpers";
 import { EmergencyQrCode } from "@/components/emergency-qr";
+import { ChildGrowthPanel } from "@/components/child-growth-panel";
 import {
   SharedPersonView,
   type EmergencyProfile,
@@ -55,6 +57,7 @@ import {
   type SharedPermissionKey
 } from "@/components/shared-person-view";
 import { apiGet, apiJson } from "@/lib/api";
+import { futureApi, type ChildGrowthProfile } from "@/lib/future-api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -63,7 +66,7 @@ type RoleKey = "owner" | "parent" | "child" | "doctor" | "caregiver" | "emergenc
 type PresetKey = "emergency_only" | "caregiver" | "doctor_visit" | "full_family" | "pause_all";
 type SimplePreset = "full_family" | "caregiver" | "emergency_only";
 type AuditCategory = "all" | "views" | "ai" | "permissions" | "invites";
-type ActiveView = "home" | "summary" | "emergency" | "history";
+type ActiveView = "home" | "summary" | "emergency" | "history" | "children";
 
 type PermissionGrant = {
   id: number;
@@ -424,6 +427,7 @@ function FamilyCareContent() {
   const [emergencyShares, setEmergencyShares] = useState<EmergencyShare[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [auditCategory, setAuditCategory] = useState<AuditCategory>("all");
+  const [childProfiles, setChildProfiles] = useState<ChildGrowthProfile[]>([]);
 
   // Navigation
   const [openMembershipId, setOpenMembershipId] = useState<number | null>(null);
@@ -497,14 +501,15 @@ function FamilyCareContent() {
 
   const loadAll = useCallback(async (authToken: string) => {
     setError("");
-    const [circlesRes, connRes, pendingRes, summariesRes, sharesRes, previewRes] =
+    const [circlesRes, connRes, pendingRes, summariesRes, sharesRes, previewRes, childrenRes] =
       await Promise.allSettled([
         apiGet<FamilyCircle[]>("/family-care/circles/", authToken),
         apiGet<UnifiedConnection[]>("/family-care/connections/", authToken),
         apiGet<PendingInvite[]>("/family-care/invitations/pending/", authToken),
         apiGet<DoctorSummary[]>("/family-care/doctor-summaries/", authToken),
         apiGet<EmergencyShare[]>("/family-care/emergency-shares/", authToken),
-        apiGet<EmergencyProfile>("/family-care/emergency-shares/preview/", authToken)
+        apiGet<EmergencyProfile>("/family-care/emergency-shares/preview/", authToken),
+        futureApi.listChildren(authToken)
       ]);
     const failed: string[] = [];
     if (circlesRes.status === "fulfilled") setCircles(circlesRes.value);
@@ -518,6 +523,7 @@ function FamilyCareContent() {
     if (sharesRes.status === "fulfilled") setEmergencyShares(sharesRes.value);
     else failed.push("emergency cards");
     if (previewRes.status === "fulfilled") setEmergencyPreview(previewRes.value);
+    if (childrenRes.status === "fulfilled") setChildProfiles(childrenRes.value);
     if (failed.length) setError(`Could not load ${failed.join(", ")}. Please refresh.`);
   }, []);
 
@@ -1143,6 +1149,12 @@ function FamilyCareContent() {
               <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-700">
                 Contacts: {emergencyPreview.emergency_contacts?.length ?? 0}
               </span>
+              <span className="rounded-full bg-emerald-50 px-3 py-1 text-emerald-700">
+                Insurance: {emergencyPreview.insurance?.length ?? 0} opted in
+              </span>
+              <span className="rounded-full bg-blue-50 px-3 py-1 text-claro-blue">
+                Doctors: {emergencyPreview.doctor_contacts?.length ?? 0} opted in
+              </span>
             </div>
           ) : null}
           <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
@@ -1237,6 +1249,37 @@ function FamilyCareContent() {
           confirmLabel="Revoke"
           onCancel={() => setRevokeShareTarget(null)}
           onConfirm={() => void handleRevokeQr()}
+        />
+      </div>
+    );
+  }
+
+  // Quiet sub-view: Child Growth Profiles & Charts
+  if (view === "children") {
+    return (
+      <div className="mx-auto max-w-3xl space-y-5 px-4 py-8 sm:px-6">
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setView("home")}
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-claro-blue hover:underline"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden />
+            Family Care
+          </button>
+          <Link href="/care?tab=vaccinations" className="text-xs font-semibold text-claro-blue hover:underline">
+            Manage pediatric vaccines →
+          </Link>
+        </div>
+
+        {error ? <InlineValidation>{error}</InlineValidation> : null}
+        {notice ? <SuccessLine>{notice}</SuccessLine> : null}
+
+        <ChildGrowthPanel
+          token={token}
+          profiles={childProfiles}
+          onRefresh={() => loadAll(token)}
+          onBanner={(b) => (b.tone === "error" ? setError(b.text) : flash(b.text))}
         />
       </div>
     );
@@ -1832,8 +1875,8 @@ function FamilyCareContent() {
         )}
       </section>
 
-      {/* QUIET UTILITY STRIP (Replaces 2 Extra Top Tabs!) */}
-      <section className="grid gap-3 pt-2 sm:grid-cols-2">
+      {/* QUIET UTILITY STRIP */}
+      <section className="grid gap-3 pt-2 sm:grid-cols-3">
         <button
           type="button"
           onClick={() => setView("summary")}
@@ -1866,6 +1909,25 @@ function FamilyCareContent() {
               <p className="text-sm font-semibold text-slate-900">My Emergency QR</p>
               <p className="text-xs text-slate-500">
                 {activeShares.length ? `${activeShares.length} active card(s)` : "Create scannable card"}
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="h-4 w-4 text-slate-400" aria-hidden />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setView("children")}
+          className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 text-left shadow-sm transition hover:border-teal-300"
+        >
+          <div className="flex items-center gap-3">
+            <span className="grid h-10 w-10 place-items-center rounded-xl bg-teal-50 text-teal-700">
+              <Baby className="h-5 w-5" aria-hidden />
+            </span>
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Child Growth</p>
+              <p className="text-xs text-slate-500">
+                {childProfiles.length ? `${childProfiles.length} profile(s)` : "Growth & vaccines"}
               </p>
             </div>
           </div>

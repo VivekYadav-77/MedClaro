@@ -82,8 +82,15 @@ const EVENT_TYPE_OPTIONS = [
   { value: "all", label: "All" },
   { value: "report", label: "Reports" },
   { value: "prescription", label: "Prescriptions" },
+  { value: "appointment", label: "Appointments" },
+  { value: "vaccination", label: "Vaccines" },
   { value: "symptom", label: "Symptoms" },
-  { value: "journal", label: "Journal" }
+  { value: "journal", label: "Journal" },
+  { value: "wearable", label: "Wearables" },
+  { value: "child_growth", label: "Child Growth" },
+  { value: "womens_health", label: "Women's Health" },
+  { value: "second_opinion", label: "Second Opinion" },
+  { value: "insurance", label: "Insurance" }
 ];
 
 const LABEL_OPTIONS = [
