@@ -198,6 +198,14 @@ export default function HomePage() {
               records, highlights uncertainty, and prepares questions for qualified
               care. The landing page now says that clearly before users enter the app.
             </p>
+            <div className="mt-6 flex flex-wrap gap-5 text-sm font-semibold">
+              <Link className="text-emerald-300 hover:text-emerald-200 hover:underline" href="/medical-disclaimer">
+                Read Medical Disclaimer
+              </Link>
+              <Link className="text-slate-300 hover:text-white hover:underline" href="/privacy">
+                Privacy Policy
+              </Link>
+            </div>
           </div>
           <div className="rounded-md border border-white/15 bg-white/10 p-5">
             <div className="flex items-center gap-3">
