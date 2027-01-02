@@ -8,6 +8,8 @@ import {
   Apple,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Droplets,
   Dumbbell,
   Loader2,
@@ -155,6 +157,8 @@ export default function DailyHealthPage() {
   const [search, setSearch] = useState("");
   const [symptomFilter, setSymptomFilter] = useState<"all" | "ongoing" | "resolved">("all");
   const [planTab, setPlanTab] = useState<"diet" | "exercise">("diet");
+  const [showOlderPlans, setShowOlderPlans] = useState(false);
+  const [expandedPlanIds, setExpandedPlanIds] = useState<number[]>([]);
   const [symptoms, setSymptoms] = useState<SymptomLog[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
   const [plans, setPlans] = useState<LifestylePlan[]>([]);
@@ -868,67 +872,181 @@ export default function DailyHealthPage() {
               </p>
             </div>
           ) : (
-            <div className="space-y-4">
-              {filteredPlans.map((plan) => (
-                <article
-                  key={plan.id}
-                  className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm"
-                >
-                  {plan.is_outdated ? (
-                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
-                      <span>
-                        <strong>Outdated plan:</strong> {plan.outdated_reason || "Newer health records are available."}
+            (() => {
+              const latestPlan = filteredPlans[0];
+              const olderPlans = filteredPlans.slice(1);
+              return (
+                <div className="space-y-4">
+                  <article
+                    key={latestPlan.id}
+                    className="rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm"
+                  >
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                        Latest {planTab} plan
                       </span>
-                      <button
-                        className="font-semibold underline"
-                        type="button"
-                        disabled={planningType !== null}
-                        onClick={() => generatePlan(plan.plan_type as "diet" | "exercise")}
-                      >
-                        Refresh plan
-                      </button>
+                      {latestPlan.generated_at ? (
+                        <span className="text-xs text-slate-500">
+                          Created {formatLocalDate(latestPlan.generated_at)}
+                        </span>
+                      ) : null}
                     </div>
-                  ) : null}
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <h2 className="text-xl font-semibold text-claro-ink">{plan.title}</h2>
-                      <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-600">{plan.summary}</p>
+                    {latestPlan.is_outdated ? (
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                        <span>
+                          <strong>Outdated plan:</strong> {latestPlan.outdated_reason || "Newer health records are available."}
+                        </span>
+                        <button
+                          className="font-semibold underline"
+                          type="button"
+                          disabled={planningType !== null}
+                          onClick={() => generatePlan(latestPlan.plan_type as "diet" | "exercise")}
+                        >
+                          Refresh plan
+                        </button>
+                      </div>
+                    ) : null}
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h2 className="text-xl font-semibold text-claro-ink">{latestPlan.title}</h2>
+                        <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-600">{latestPlan.summary}</p>
+                      </div>
+                      <ReadAloudButton
+                        text={`${latestPlan.title}. ${latestPlan.summary} Recommendations: ${latestPlan.recommendations.join(". ")}`}
+                        label="Listen"
+                      />
                     </div>
-                    <ReadAloudButton
-                      text={`${plan.title}. ${plan.summary} Recommendations: ${plan.recommendations.join(". ")}`}
-                      label="Listen"
-                    />
-                  </div>
 
-                  <div className="mt-5 grid gap-4 md:grid-cols-2">
-                    <PlanList
-                      icon={<CheckCircle2 className="h-4 w-4 text-claro-mint" aria-hidden />}
-                      title="Recommended"
-                      items={plan.recommendations}
-                      bg="bg-emerald-50/50"
-                    />
-                    <PlanList
-                      icon={<AlertCircle className="h-4 w-4 text-amber-700" aria-hidden />}
-                      title="Avoid / Be careful with"
-                      items={plan.restrictions}
-                      bg="bg-amber-50/50"
-                    />
-                    <PlanList
-                      icon={<Stethoscope className="h-4 w-4 text-claro-blue" aria-hidden />}
-                      title="Ask your doctor"
-                      items={plan.doctor_consultation_prompts}
-                      bg="bg-blue-50/50"
-                    />
-                    <PlanList
-                      icon={<ShieldAlert className="h-4 w-4 text-slate-500" aria-hidden />}
-                      title="Safety notes"
-                      items={plan.safety_notes}
-                      bg="bg-slate-50"
-                    />
-                  </div>
-                </article>
-              ))}
-            </div>
+                    <div className="mt-5 grid gap-4 md:grid-cols-2">
+                      <PlanList
+                        icon={<CheckCircle2 className="h-4 w-4 text-claro-mint" aria-hidden />}
+                        title="Recommended"
+                        items={latestPlan.recommendations}
+                        bg="bg-emerald-50/50"
+                      />
+                      <PlanList
+                        icon={<AlertCircle className="h-4 w-4 text-amber-700" aria-hidden />}
+                        title="Avoid / Be careful with"
+                        items={latestPlan.restrictions}
+                        bg="bg-amber-50/50"
+                      />
+                      <PlanList
+                        icon={<Stethoscope className="h-4 w-4 text-claro-blue" aria-hidden />}
+                        title="Ask your doctor"
+                        items={latestPlan.doctor_consultation_prompts}
+                        bg="bg-blue-50/50"
+                      />
+                      <PlanList
+                        icon={<ShieldAlert className="h-4 w-4 text-slate-500" aria-hidden />}
+                        title="Safety notes"
+                        items={latestPlan.safety_notes}
+                        bg="bg-slate-50"
+                      />
+                    </div>
+                  </article>
+
+                  {olderPlans.length > 0 ? (
+                    <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+                      <button
+                        type="button"
+                        onClick={() => setShowOlderPlans((v) => !v)}
+                        className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition hover:bg-slate-50"
+                      >
+                        <span className="text-sm font-semibold text-claro-ink">
+                          Previous {planTab} plans ({olderPlans.length})
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500">
+                          {showOlderPlans ? "Hide" : "Show history"}
+                          {showOlderPlans ? (
+                            <ChevronUp className="h-4 w-4" aria-hidden />
+                          ) : (
+                            <ChevronDown className="h-4 w-4" aria-hidden />
+                          )}
+                        </span>
+                      </button>
+
+                      {showOlderPlans ? (
+                        <div className="divide-y divide-slate-100 border-t border-slate-100">
+                          {olderPlans.map((plan) => {
+                            const expanded = expandedPlanIds.includes(plan.id);
+                            return (
+                              <div key={plan.id} className="p-4 sm:px-5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedPlanIds((prev) =>
+                                      prev.includes(plan.id)
+                                        ? prev.filter((id) => id !== plan.id)
+                                        : [...prev, plan.id]
+                                    )
+                                  }
+                                  className="flex w-full items-start justify-between gap-3 text-left"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <h3 className="text-sm font-semibold text-claro-ink">{plan.title}</h3>
+                                      {plan.is_outdated ? (
+                                        <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                                          Outdated
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <p className="mt-0.5 line-clamp-1 text-xs text-slate-500">
+                                      {plan.generated_at ? `${formatLocalDate(plan.generated_at)} · ` : ""}
+                                      {plan.summary}
+                                    </p>
+                                  </div>
+                                  <span className="mt-0.5 shrink-0 text-xs font-semibold text-claro-blue">
+                                    {expanded ? "Collapse" : "View"}
+                                  </span>
+                                </button>
+
+                                {expanded ? (
+                                  <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+                                    <div className="flex justify-end">
+                                      <ReadAloudButton
+                                        text={`${plan.title}. ${plan.summary} Recommendations: ${plan.recommendations.join(". ")}`}
+                                        label="Listen"
+                                      />
+                                    </div>
+                                    <div className="grid gap-3 md:grid-cols-2">
+                                      <PlanList
+                                        icon={<CheckCircle2 className="h-4 w-4 text-claro-mint" aria-hidden />}
+                                        title="Recommended"
+                                        items={plan.recommendations}
+                                        bg="bg-emerald-50/50"
+                                      />
+                                      <PlanList
+                                        icon={<AlertCircle className="h-4 w-4 text-amber-700" aria-hidden />}
+                                        title="Avoid / Be careful with"
+                                        items={plan.restrictions}
+                                        bg="bg-amber-50/50"
+                                      />
+                                      <PlanList
+                                        icon={<Stethoscope className="h-4 w-4 text-claro-blue" aria-hidden />}
+                                        title="Ask your doctor"
+                                        items={plan.doctor_consultation_prompts}
+                                        bg="bg-blue-50/50"
+                                      />
+                                      <PlanList
+                                        icon={<ShieldAlert className="h-4 w-4 text-slate-500" aria-hidden />}
+                                        title="Safety notes"
+                                        items={plan.safety_notes}
+                                        bg="bg-slate-50"
+                                      />
+                                    </div>
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </div>
+              );
+            })()
           )}
         </div>
       ) : null}

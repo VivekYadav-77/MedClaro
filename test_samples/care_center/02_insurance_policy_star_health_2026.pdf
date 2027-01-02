@@ -1,0 +1,83 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Length 1093 >>
+stream
+BT
+/F1 18 Tf
+50 770 Td
+(HEALTH INSURANCE POLICY SCHEDULE) Tj
+/F2 11 Tf
+0 -22 Td
+(Sample Document for MedClaro Insurance Folder & Vault Testing) Tj
+0 -14 Td
+(__________________________________________________________________________) Tj
+0 -24 Td
+/F1 12 Tf
+(Policy Summary) Tj
+/F2 10.5 Tf
+0 -18 Td
+(Insurer: Star Health & Allied Insurance \(SAMPLE\)) Tj
+0 -16 Td
+(Policy Number: SH-IND-2026-84920) Tj
+0 -16 Td
+(Coverage Type: Family Floater \(Self, Spouse, Child\)) Tj
+0 -16 Td
+(Sum Insured: INR 10,00,000) Tj
+0 -16 Td
+(Policy Period: 2026-04-01 to 2027-03-31) Tj
+0 -16 Td
+0 -12 Td
+/F1 12 Tf
+(Insured Members) Tj
+/F2 10.5 Tf
+0 -18 Td
+(1. Vivek Yadav \(Primary, 34M\)) Tj
+0 -16 Td
+(2. Rohan Yadav \(Dependent Child, 8M\)) Tj
+0 -16 Td
+0 -12 Td
+/F1 12 Tf
+(Emergency Cashless & Claims) Tj
+/F2 10.5 Tf
+0 -18 Td
+(24x7 Claim Helpline: +91-1800-425-2255) Tj
+0 -16 Td
+(TPA Desk Email: claims-sample@example.invalid) Tj
+0 -16 Td
+(Annual Preventive Health Checkup: Eligible \(INR 3,500 limit\)) Tj
+0 -16 Td
+0 -12 Td
+(DISCLAIMER: Synthetic test document generated for local MedClaro testing.) Tj
+0 -16 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000326 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1541
+%%EOF

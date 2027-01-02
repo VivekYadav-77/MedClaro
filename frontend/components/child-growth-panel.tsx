@@ -120,7 +120,10 @@ export function ChildGrowthPanel({
       {profiles.length ? (
         <div className="space-y-4">
           {profiles.map((child) => {
-            const chartPoints = [...child.measurements].reverse();
+            const sortedDesc = [...child.measurements].sort(
+              (a, b) => new Date(b.measured_on).getTime() - new Date(a.measured_on).getTime()
+            );
+            const chartPoints = [...sortedDesc].reverse();
             return (
               <CareCard key={child.id} className="space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -178,9 +181,13 @@ export function ChildGrowthPanel({
                   <GrowthMiniChart points={chartPoints} />
                 ) : null}
 
-                {child.measurements.length ? (
+                {sortedDesc.length ? (
                   <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/60 px-3.5">
-                    {child.measurements.slice(0, 6).map((m) => (
+                    <div className="flex items-center justify-between py-2 text-[11px] font-medium text-slate-400">
+                      <span>Recorded readings</span>
+                      <span>Newest first</span>
+                    </div>
+                    {sortedDesc.slice(0, 8).map((m) => (
                       <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
                         <span className="font-semibold text-slate-800">{formatShortDate(m.measured_on)}</span>
                         <span className="text-slate-600">
@@ -295,41 +302,98 @@ export function ChildGrowthPanel({
 }
 
 function GrowthMiniChart({ points }: { points: ChildGrowthMeasurement[] }) {
-  const heightVals = points.map((p) => (p.height_cm ? Number(p.height_cm) : null)).filter((v): v is number => v !== null);
-  const weightVals = points.map((p) => (p.weight_kg ? Number(p.weight_kg) : null)).filter((v): v is number => v !== null);
-
-  function toPolyline(vals: number[], w = 260, h = 64) {
-    if (vals.length < 2) return "";
-    const min = Math.min(...vals);
-    const max = Math.max(...vals);
-    const span = Math.max(max - min, 1);
-    return vals
-      .map((v, i) => {
-        const x = (i / (vals.length - 1)) * (w - 16) + 8;
-        const y = h - 10 - ((v - min) / span) * (h - 20);
-        return `${x},${y}`;
-      })
-      .join(" ");
-  }
+  const ordered = [...points].sort(
+    (a, b) => new Date(a.measured_on).getTime() - new Date(b.measured_on).getTime()
+  );
+  const heightSeries = ordered
+    .filter((p) => p.height_cm !== null && p.height_cm !== "")
+    .map((p) => ({ date: p.measured_on, value: Number(p.height_cm) }))
+    .filter((p) => !Number.isNaN(p.value));
+  const weightSeries = ordered
+    .filter((p) => p.weight_kg !== null && p.weight_kg !== "")
+    .map((p) => ({ date: p.measured_on, value: Number(p.weight_kg) }))
+    .filter((p) => !Number.isNaN(p.value));
 
   return (
     <div className="grid gap-3 sm:grid-cols-2">
-      {heightVals.length >= 2 ? (
-        <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3">
-          <p className="text-[11px] font-semibold text-slate-500">Height trend (cm)</p>
-          <svg viewBox="0 0 260 64" className="mt-1 h-16 w-full" role="img" aria-label="Child height trend">
-            <polyline fill="none" stroke="#0f766e" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={toPolyline(heightVals)} />
-          </svg>
-        </div>
+      {heightSeries.length >= 2 ? (
+        <MetricTrendCard
+          title="Height trend (cm)"
+          unit="cm"
+          color="#0f766e"
+          series={heightSeries}
+          ariaLabel="Child height trend"
+        />
       ) : null}
-      {weightVals.length >= 2 ? (
-        <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3">
-          <p className="text-[11px] font-semibold text-slate-500">Weight trend (kg)</p>
-          <svg viewBox="0 0 260 64" className="mt-1 h-16 w-full" role="img" aria-label="Child weight trend">
-            <polyline fill="none" stroke="#1f6feb" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={toPolyline(weightVals)} />
-          </svg>
-        </div>
+      {weightSeries.length >= 2 ? (
+        <MetricTrendCard
+          title="Weight trend (kg)"
+          unit="kg"
+          color="#1f6feb"
+          series={weightSeries}
+          ariaLabel="Child weight trend"
+        />
       ) : null}
+    </div>
+  );
+}
+
+function MetricTrendCard({
+  title,
+  unit,
+  color,
+  series,
+  ariaLabel
+}: {
+  title: string;
+  unit: string;
+  color: string;
+  series: { date: string; value: number }[];
+  ariaLabel: string;
+}) {
+  const w = 280;
+  const h = 76;
+  const padX = 14;
+  const padY = 14;
+  const vals = series.map((s) => s.value);
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const span = Math.max(max - min, 0.5);
+  const coords = series.map((s, i) => ({
+    ...s,
+    x: padX + (i / Math.max(series.length - 1, 1)) * (w - padX * 2),
+    y: h - padY - ((s.value - min) / span) * (h - padY * 2)
+  }));
+  const poly = coords.map((c) => `${c.x},${c.y}`).join(" ");
+  const first = series[0];
+  const last = series[series.length - 1];
+
+  return (
+    <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[11px] font-semibold text-slate-600">{title}</p>
+        <p className="text-[11px] text-slate-500">
+          {min.toFixed(1)}–{max.toFixed(1)} {unit}
+        </p>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="mt-1.5 h-[76px] w-full" role="img" aria-label={ariaLabel}>
+        <polyline fill="none" stroke={color} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={poly} />
+        {coords.map((c, idx) => (
+          <g key={`${c.date}-${idx}`}>
+            <circle cx={c.x} cy={c.y} r="4" fill="#ffffff" stroke={color} strokeWidth="2.2">
+              <title>{`${formatShortDate(c.date)}: ${c.value} ${unit}`}</title>
+            </circle>
+          </g>
+        ))}
+      </svg>
+      <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+        <span>
+          {formatShortDate(first.date)} ({first.value} {unit})
+        </span>
+        <span>
+          {formatShortDate(last.date)} ({last.value} {unit})
+        </span>
+      </div>
     </div>
   );
 }

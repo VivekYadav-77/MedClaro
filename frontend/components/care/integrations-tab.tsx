@@ -249,21 +249,46 @@ function StatBox({ label, value }: { label: string; value: string }) {
 }
 
 function StepSparkline({ points }: { points: WearableDailySummary[] }) {
-  const values = points.map((p) => p.steps ?? 0);
+  const ordered = [...points].sort(
+    (a, b) => new Date(a.recorded_on).getTime() - new Date(b.recorded_on).getTime()
+  );
+  const values = ordered.map((p) => p.steps ?? 0);
+  const min = Math.min(...values);
   const max = Math.max(...values, 1000);
-  const width = 520;
-  const height = 80;
-  const coords = values
-    .map((v, i) => {
-      const x = (i / Math.max(values.length - 1, 1)) * (width - 16) + 8;
-      const y = height - 10 - (v / max) * (height - 20);
-      return `${x},${y}`;
-    })
-    .join(" ");
+  const span = Math.max(max - min, 500);
+  const width = 560;
+  const height = 96;
+  const padX = 18;
+  const padY = 16;
+  const coords = ordered.map((p, i) => ({
+    date: p.recorded_on,
+    value: p.steps ?? 0,
+    x: padX + (i / Math.max(ordered.length - 1, 1)) * (width - padX * 2),
+    y: height - padY - (((p.steps ?? 0) - min) / span) * (height - padY * 2)
+  }));
+  const poly = coords.map((c) => `${c.x},${c.y}`).join(" ");
+  const first = ordered[0];
+  const last = ordered[ordered.length - 1];
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="mt-3 h-20 w-full" role="img" aria-label="Daily steps chart">
-      <polyline fill="none" stroke="#1f6feb" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" points={coords} />
-    </svg>
+    <div className="mt-2">
+      <div className="mb-1 flex items-center justify-between text-[11px] text-slate-500">
+        <span>Range: {min.toLocaleString()} – {max.toLocaleString()} steps</span>
+        <span>{ordered.length} days</span>
+      </div>
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" role="img" aria-label="Daily steps chart">
+        <line x1={padX} y1={height - padY} x2={width - padX} y2={height - padY} stroke="#e2e8f0" strokeWidth="1" />
+        <polyline fill="none" stroke="#1f6feb" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" points={poly} />
+        {coords.map((c) => (
+          <circle key={c.date} cx={c.x} cy={c.y} r="4.5" fill="#ffffff" stroke="#1f6feb" strokeWidth="2.5">
+            <title>{`${formatShortDate(c.date)}: ${c.value.toLocaleString()} steps`}</title>
+          </circle>
+        ))}
+      </svg>
+      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+        <span>{formatShortDate(first.recorded_on)} ({(first.steps ?? 0).toLocaleString()})</span>
+        <span>{formatShortDate(last.recorded_on)} ({(last.steps ?? 0).toLocaleString()})</span>
+      </div>
+    </div>
   );
 }

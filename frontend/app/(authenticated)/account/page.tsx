@@ -27,6 +27,7 @@ import { LoadingState, UnauthorizedState } from "@/components/app-states";
 import { Modal } from "@/components/design-system";
 import { UserAvatar } from "@/components/user-avatar";
 import { ApiError, accountsApi } from "@/lib/api";
+import { compressFileForUpload, formatFileSize } from "@/lib/file-compression";
 import { getUserDisplayName, type SessionUser, useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -311,10 +312,23 @@ export default function AccountPage() {
     setAvatarBusy(true);
 
     try {
-      const updated = await accountsApi.uploadAvatar<SessionUser>(file, token);
+      const compression =
+        file.type === "image/gif"
+          ? null
+          : await compressFileForUpload(file, "balanced", {
+              maxDimOverride: 512,
+              qualityOverride: 0.8
+            });
+      const uploadFile = compression?.file ?? file;
+      const updated = await accountsApi.uploadAvatar<SessionUser>(uploadFile, token);
       updateUser(updated);
       setAvatarPreview(null);
-      setBanner({ tone: "success", text: "Profile photo updated." });
+      setBanner({
+        tone: "success",
+        text: compression?.wasCompressed
+          ? `Profile photo updated (${formatFileSize(compression.originalBytes)} → ${formatFileSize(compression.compressedBytes)}, saved ${compression.savedPercent}%).`
+          : "Profile photo updated."
+      });
     } catch (error) {
       setAvatarPreview(null);
       setBanner({

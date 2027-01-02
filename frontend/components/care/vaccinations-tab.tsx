@@ -1,7 +1,8 @@
 "use client";
 
-import { FormEvent, useState } from "react";
-import { Check, Loader2, Plus, Syringe, Trash2 } from "lucide-react";
+import { FormEvent, useRef, useState } from "react";
+import { Check, Eye, FileCheck2, Loader2, Plus, Syringe, Trash2, Upload } from "lucide-react";
+import { DocumentPreviewDrawer } from "@/components/analysis-helpers";
 import { Modal } from "@/components/design-system";
 import {
   CareCard,
@@ -12,6 +13,8 @@ import {
   extractCareError,
   formatShortDate
 } from "@/components/care/care-primitives";
+import { documentsApi } from "@/lib/api";
+import { compressFileForUpload, formatFileSize } from "@/lib/file-compression";
 import { futureApi, type ChildGrowthProfile, type VaccinationRecord } from "@/lib/future-api";
 import { cn } from "@/lib/ui";
 
@@ -37,9 +40,11 @@ export function VaccinationsTab({
   onRefresh: () => Promise<void>;
   onBanner: (b: { tone: "success" | "error"; text: string }) => void;
 }) {
+  const certFileInputRef = useRef<HTMLInputElement | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<{ id: number; title: string } | null>(null);
 
   const [vaccineName, setVaccineName] = useState("");
   const [doseLabel, setDoseLabel] = useState("");
@@ -50,6 +55,14 @@ export function VaccinationsTab({
   const [documentId, setDocumentId] = useState("");
   const [notes, setNotes] = useState("");
 
+  // Inline certificate upload state
+  const [showCertUpload, setShowCertUpload] = useState(false);
+  const [certTitle, setCertTitle] = useState("");
+  const [uploadingCert, setUploadingCert] = useState(false);
+  const [certStatus, setCertStatus] = useState("");
+  const [certError, setCertError] = useState("");
+  const [localCertDocs, setLocalCertDocs] = useState<VaultDocOption[]>([]);
+
   function resetForm() {
     setVaccineName("");
     setDoseLabel("");
@@ -59,6 +72,67 @@ export function VaccinationsTab({
     setChildId("");
     setDocumentId("");
     setNotes("");
+    setShowCertUpload(false);
+    setCertTitle("");
+    setCertStatus("");
+    setCertError("");
+    if (certFileInputRef.current) certFileInputRef.current.value = "";
+  }
+
+  async function handleInlineCertUpload(picked?: File | null) {
+    if (!picked) return;
+    setUploadingCert(true);
+    setCertError("");
+    setCertStatus("");
+    try {
+      const compression = await compressFileForUpload(picked, "balanced");
+      const fallbackTitle =
+        certTitle.trim() ||
+        (vaccineName.trim()
+          ? `${vaccineName.trim()} Certificate`
+          : picked.name.replace(/\.[^/.]+$/, "").replaceAll("_", " ").replaceAll("-", " ").trim());
+
+      const form = new FormData();
+      form.append("title", fallbackTitle || picked.name);
+      form.append("document_type", "vaccination_certificate");
+      if (administeredOn) form.append("source_date", administeredOn);
+      form.append("description", provider.trim() ? `Uploaded from Vaccination Tracker · ${provider.trim()}` : "Uploaded from Vaccination Tracker");
+      form.append("file", compression.file);
+
+      const uploaded = await documentsApi.upload<{
+        id: number;
+        title: string;
+        document_type: string;
+        source_date: string | null;
+        size_bytes?: number;
+        analysis_handoff?: { compression?: { saved_bytes?: number } };
+      }>(form, token);
+
+      const newOption: VaultDocOption = {
+        id: uploaded.id,
+        title: uploaded.title,
+        document_type: uploaded.document_type || "vaccination_certificate",
+        source_date: uploaded.source_date ?? null
+      };
+      setLocalCertDocs((prev) => [newOption, ...prev.filter((d) => d.id !== newOption.id)]);
+      setDocumentId(String(newOption.id));
+      setShowCertUpload(false);
+      setCertTitle("");
+
+      const serverSaved = uploaded.analysis_handoff?.compression?.saved_bytes ?? 0;
+      const totalSaved = compression.savedBytes + serverSaved;
+      setCertStatus(
+        totalSaved > 0 && picked.size > 0
+          ? `Uploaded & linked "${newOption.title}" (${Math.round((totalSaved / picked.size) * 100)}% smaller).`
+          : `Uploaded & linked "${newOption.title}" (${formatFileSize(uploaded.size_bytes ?? compression.compressedBytes)}).`
+      );
+      await onRefresh();
+    } catch (err) {
+      setCertError(extractCareError(err, "Upload failed. Use PDF, PNG, JPG, WEBP, DOC, or DOCX under 20 MB."));
+    } finally {
+      setUploadingCert(false);
+      if (certFileInputRef.current) certFileInputRef.current.value = "";
+    }
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -116,9 +190,14 @@ export function VaccinationsTab({
     }
   }
 
-  const certDocs = docs.filter((d) =>
+  const mergedDocs = [
+    ...localCertDocs,
+    ...docs.filter((d) => !localCertDocs.some((ld) => ld.id === d.id))
+  ];
+  const certDocs = mergedDocs.filter((d) =>
     ["vaccination_certificate", "lab_report", "other"].includes(d.document_type)
   );
+  const docTitleById = new Map(mergedDocs.map((d) => [d.id, d.title]));
 
   return (
     <div className="space-y-4">
@@ -176,6 +255,21 @@ export function VaccinationsTab({
                   </p>
                   {rec.reminder_rules[0] ? (
                     <p className="mt-1.5 text-xs text-slate-600">{rec.reminder_rules[0]}</p>
+                  ) : null}
+                  {rec.document_id ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewDoc({
+                          id: rec.document_id!,
+                          title: docTitleById.get(rec.document_id!) || `${rec.vaccine_name} Certificate`
+                        })
+                      }
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
+                    >
+                      <Eye className="h-3 w-3" aria-hidden />
+                      View linked certificate
+                    </button>
                   ) : null}
                 </div>
               </div>
@@ -280,9 +374,30 @@ export function VaccinationsTab({
               </CareField>
             ) : null}
           </div>
-          {certDocs.length ? (
-            <CareField label="Link certificate from Medical Vault (optional)">
-              <select className={careInputClass} value={documentId} onChange={(e) => setDocumentId(e.target.value)}>
+          <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700">
+                Link certificate from Medical Vault (optional)
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCertError("");
+                  setShowCertUpload((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-claro-blue ring-1 ring-blue-200 transition hover:bg-blue-50"
+              >
+                <Upload className="h-3 w-3" aria-hidden />
+                {showCertUpload ? "Hide upload" : "Add new certificate"}
+              </button>
+            </div>
+
+            {certDocs.length ? (
+              <select
+                className={careInputClass}
+                value={documentId}
+                onChange={(e) => setDocumentId(e.target.value)}
+              >
                 <option value="">None</option>
                 {certDocs.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -290,8 +405,65 @@ export function VaccinationsTab({
                   </option>
                 ))}
               </select>
-            </CareField>
-          ) : null}
+            ) : (
+              <p className="text-xs text-slate-500">
+                No certificates in your vault yet — upload one right here.
+              </p>
+            )}
+
+            {showCertUpload ? (
+              <div className="space-y-2.5 rounded-xl border border-blue-200 bg-white p-3">
+                <input
+                  className={careInputClass}
+                  placeholder={
+                    vaccineName.trim()
+                      ? `Title (defaults to "${vaccineName.trim()} Certificate")`
+                      : "Certificate title (optional)"
+                  }
+                  value={certTitle}
+                  onChange={(e) => setCertTitle(e.target.value)}
+                />
+                <input
+                  ref={certFileInputRef}
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx"
+                  className="sr-only"
+                  onChange={(e) => void handleInlineCertUpload(e.target.files?.[0])}
+                />
+                <button
+                  type="button"
+                  disabled={uploadingCert}
+                  onClick={() => certFileInputRef.current?.click()}
+                  className="flex min-h-16 w-full flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-3 py-3 text-center text-xs transition hover:border-claro-blue hover:bg-blue-50/40 disabled:opacity-60"
+                >
+                  {uploadingCert ? (
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-claro-blue">
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                      Compressing &amp; uploading...
+                    </span>
+                  ) : (
+                    <>
+                      <Upload className="h-4 w-4 text-claro-blue" aria-hidden />
+                      <span className="mt-1 font-semibold text-slate-700">
+                        Choose PDF, image, DOC, or DOCX
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        Saves to Medical Vault &amp; links automatically (auto-compressed)
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : null}
+
+            {certStatus ? (
+              <p className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                <FileCheck2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                {certStatus}
+              </p>
+            ) : null}
+            {certError ? <p className="text-xs font-medium text-rose-700">{certError}</p> : null}
+          </div>
           <CareField label="Notes (optional)">
             <textarea
               className={careInputClass}
@@ -320,6 +492,14 @@ export function VaccinationsTab({
           </div>
         </form>
       </Modal>
+
+      <DocumentPreviewDrawer
+        open={Boolean(previewDoc)}
+        documentId={previewDoc?.id ?? null}
+        title={previewDoc?.title ?? "Certificate"}
+        token={token}
+        onClose={() => setPreviewDoc(null)}
+      />
     </div>
   );
 }

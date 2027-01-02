@@ -3,6 +3,7 @@ from pathlib import Path
 from django.conf import settings
 from rest_framework import serializers
 
+from .compression import optimize_uploaded_document
 from .models import MedicalDocument
 
 
@@ -94,17 +95,22 @@ class MedicalDocumentUploadSerializer(serializers.ModelSerializer):
         return uploaded_file
 
     def create(self, validated_data):
-        uploaded_file = validated_data["file"]
+        uploaded_file = validated_data.pop("file")
+        original_name = uploaded_file.name
+        optimized_file, compression_meta = optimize_uploaded_document(uploaded_file)
+        stored_size = getattr(optimized_file, "size", compression_meta["stored_bytes"])
         return MedicalDocument.objects.create(
             owner=self.context["request"].user,
-            original_filename=uploaded_file.name,
-            content_type=getattr(uploaded_file, "content_type", ""),
-            size_bytes=uploaded_file.size,
+            file=optimized_file,
+            original_filename=original_name,
+            content_type=getattr(optimized_file, "content_type", getattr(uploaded_file, "content_type", "")),
+            size_bytes=stored_size,
             status=MedicalDocument.ProcessingStatus.UPLOADED,
             analysis_handoff={
                 "ready_for": self._handoff_target(validated_data["document_type"]),
                 "status": "pending",
-                "notes": "Document uploaded and awaiting future extraction/AI analysis.",
+                "notes": "Document uploaded and ready for review or AI analysis.",
+                "compression": compression_meta,
             },
             **validated_data,
         )

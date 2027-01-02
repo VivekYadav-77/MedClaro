@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Bookmark, BookOpen, CheckCircle2, Search, Sparkles } from "lucide-react";
+import { Bookmark, BookOpen, CheckCircle2, RotateCcw, Search, Sparkles, X } from "lucide-react";
 import { CareCard, CareEmpty, careInputClass, extractCareError } from "@/components/care/care-primitives";
 import { futureApi, type EducationItem } from "@/lib/future-api";
 import { cn } from "@/lib/ui";
@@ -32,14 +32,30 @@ export function EducationTab({
   const [onlyRecommended, setOnlyRecommended] = useState(false);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().replace(/^["'`]+|["'`]+$/g, "").toLowerCase();
     return items.filter((item) => {
       if (typeFilter && item.content_type !== typeFilter) return false;
       if (onlyRecommended && !item.is_recommended) return false;
       if (!q) return true;
-      return [item.title, item.summary, ...item.tags].join(" ").toLowerCase().includes(q);
+      return [
+        item.title,
+        item.summary,
+        ...item.tags,
+        ...item.match_reasons
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
     });
   }, [items, query, typeFilter, onlyRecommended]);
+
+  const hasFilters = Boolean(query.trim() || typeFilter || onlyRecommended);
+
+  function clearFilters() {
+    setQuery("");
+    setTypeFilter("");
+    setOnlyRecommended(false);
+  }
 
   async function toggleState(item: EducationItem, field: "is_saved" | "is_read") {
     try {
@@ -64,11 +80,21 @@ export function EducationTab({
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden />
             <input
-              className={cn(careInputClass, "pl-9")}
+              className={cn(careInputClass, query ? "pl-9 pr-9" : "pl-9")}
               placeholder="Search HbA1c, cholesterol, sleep, vaccines..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            {query ? (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setQuery("")}
+                className="absolute right-2.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+              </button>
+            ) : null}
           </div>
           <button
             type="button"
@@ -85,22 +111,39 @@ export function EducationTab({
           </button>
         </div>
 
-        <div className="flex flex-wrap gap-1.5">
-          {TYPE_FILTERS.map((f) => (
-            <button
-              key={f.key || "all"}
-              type="button"
-              onClick={() => setTypeFilter(f.key)}
-              className={cn(
-                "rounded-full px-3 py-1 text-xs font-semibold transition",
-                typeFilter === f.key
-                  ? "bg-claro-ink text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-              )}
-            >
-              {f.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            {TYPE_FILTERS.map((f) => (
+              <button
+                key={f.key || "all"}
+                type="button"
+                onClick={() => setTypeFilter(f.key)}
+                className={cn(
+                  "rounded-full px-3 py-1 text-xs font-semibold transition",
+                  typeFilter === f.key
+                    ? "bg-claro-ink text-white"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span>
+              Showing <strong className="text-slate-700">{filtered.length}</strong> of {items.length} articles
+            </span>
+            {hasFilters ? (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="inline-flex items-center gap-1 font-semibold text-claro-blue hover:underline"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden />
+                Clear
+              </button>
+            ) : null}
+          </div>
         </div>
       </CareCard>
 
@@ -163,7 +206,21 @@ export function EducationTab({
           ))}
         </div>
       ) : (
-        <CareEmpty text="No articles match your current search or filter." />
+        <CareEmpty
+          text="No articles match your current search or filter."
+          action={
+            hasFilters ? (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-xl bg-claro-blue px-4 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+                Clear filters
+              </button>
+            ) : undefined
+          }
+        />
       )}
     </div>
   );

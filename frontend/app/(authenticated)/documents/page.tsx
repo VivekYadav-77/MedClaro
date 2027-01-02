@@ -12,6 +12,8 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  Minimize2,
+  Pencil,
   Pill,
   Receipt,
   ScanLine,
@@ -26,9 +28,15 @@ import {
   DocumentPreviewDrawer,
   formatLocalDate
 } from "@/components/analysis-helpers";
-import { ConfirmDialog, Drawer, Modal } from "@/components/design-system";
+import { ConfirmDialog, Modal } from "@/components/design-system";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
 import { API_URL, apiJson, documentsApi } from "@/lib/api";
+import {
+  type CompressionMode,
+  type CompressionResult,
+  compressFileForUpload,
+  formatFileSize
+} from "@/lib/file-compression";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
@@ -46,6 +54,13 @@ type DocumentRow = {
     ready_for?: string;
     status?: string;
     notes?: string;
+    compression?: {
+      original_bytes?: number;
+      stored_bytes?: number;
+      saved_bytes?: number;
+      saved_percent?: number;
+      method?: string;
+    };
   };
   failure_reason: string;
   preview_url: string | null;
@@ -93,7 +108,18 @@ export default function DocumentsPage() {
   const [documentType, setDocumentType] = useState("lab_report");
   const [sourceDate, setSourceDate] = useState("");
   const [description, setDescription] = useState("");
+  const [compressionMode, setCompressionMode] = useState<CompressionMode>("balanced");
+  const [compressionPreview, setCompressionPreview] = useState<CompressionResult | null>(null);
+  const [compressing, setCompressing] = useState(false);
   const [uploading, setUploading] = useState(false);
+
+  // Edit modal form state
+  const [editTarget, setEditTarget] = useState<DocumentRow | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editType, setEditType] = useState("lab_report");
+  const [editSourceDate, setEditSourceDate] = useState("");
+  const [editDescription, setEditDescription] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
@@ -136,6 +162,26 @@ export default function DocumentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isReady, isSignedIn]);
 
+  useEffect(() => {
+    if (!file) {
+      setCompressionPreview(null);
+      setCompressing(false);
+      return;
+    }
+    let active = true;
+    setCompressing(true);
+    compressFileForUpload(file, compressionMode)
+      .then((res) => {
+        if (active) setCompressionPreview(res);
+      })
+      .finally(() => {
+        if (active) setCompressing(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [file, compressionMode]);
+
   async function loadDocuments() {
     setLoading(true);
     setErrorMsg("");
@@ -149,6 +195,23 @@ export default function DocumentsPage() {
     }
   }
 
+  function detectDocType(filename: string): string {
+    const low = filename.toLowerCase();
+    if (low.includes("vaccin") || low.includes("immuni") || low.includes("flu")) {
+      return "vaccination_certificate";
+    }
+    if (low.includes("rx") || low.includes("prescription") || low.includes("med")) {
+      return "prescription";
+    }
+    if (low.includes("mri")) return "mri";
+    if (low.includes("ct_") || low.includes("ct-") || low.includes("ct ")) return "ct";
+    if (low.includes("scan") || low.includes("xray")) return "scan";
+    if (low.includes("insur") || low.includes("policy")) return "insurance";
+    if (low.includes("bill")) return "bill";
+    if (low.includes("invoice") || low.includes("receipt")) return "invoice";
+    return "lab_report";
+  }
+
   function openUploadModalWithFile(picked?: File | null) {
     if (picked) {
       setFile(picked);
@@ -158,23 +221,54 @@ export default function DocumentsPage() {
         .replaceAll("-", " ")
         .trim();
       setTitle(cleanName);
-      const low = picked.name.toLowerCase();
-      if (low.includes("rx") || low.includes("prescription") || low.includes("med")) {
-        setDocumentType("prescription");
-      } else if (low.includes("scan") || low.includes("xray") || low.includes("mri")) {
-        setDocumentType("scan");
-      } else if (low.includes("insur")) {
-        setDocumentType("insurance");
-      } else if (low.includes("bill") || low.includes("invoice") || low.includes("receipt")) {
-        setDocumentType("invoice");
-      } else {
-        setDocumentType("lab_report");
-      }
+      setDocumentType(detectDocType(picked.name));
       const dateMatch = picked.name.match(/(\d{4}-\d{2}-\d{2})/);
       setSourceDate(dateMatch ? dateMatch[1] : "");
     }
     setErrorMsg("");
     setUploadOpen(true);
+  }
+
+  function openEditModal(doc: DocumentRow) {
+    setSelectedDocId(null);
+    setEditTarget(doc);
+    setEditTitle(doc.title);
+    setEditType(doc.document_type);
+    setEditSourceDate(doc.source_date ?? "");
+    setEditDescription(doc.description ?? "");
+    setErrorMsg("");
+  }
+
+  async function submitEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editTarget) return;
+    if (!editTitle.trim()) {
+      setErrorMsg("Document title cannot be empty.");
+      return;
+    }
+
+    setSavingEdit(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+    try {
+      const updated = await apiJson<DocumentRow>(`/documents/${editTarget.id}/`, {
+        method: "PATCH",
+        token,
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          document_type: editType,
+          source_date: editSourceDate || null,
+          description: editDescription.trim()
+        })
+      });
+      setDocuments((curr) => curr.map((d) => (d.id === updated.id ? updated : d)));
+      setEditTarget(null);
+      setSuccessMsg(`Updated "${updated.title}".`);
+    } catch {
+      setErrorMsg("Could not save changes to this document. Please try again.");
+    } finally {
+      setSavingEdit(false);
+    }
   }
 
   function resetUploadModal() {
@@ -183,6 +277,8 @@ export default function DocumentsPage() {
     setTitle("");
     setDescription("");
     setSourceDate("");
+    setCompressionPreview(null);
+    setCompressing(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
@@ -193,21 +289,41 @@ export default function DocumentsPage() {
       return;
     }
 
-    const form = new FormData();
-    form.append("title", title.trim() || file.name);
-    form.append("document_type", documentType);
-    form.append("description", description.trim());
-    if (sourceDate) form.append("source_date", sourceDate);
-    form.append("file", file);
-
     setUploading(true);
     setErrorMsg("");
     setSuccessMsg("");
     try {
+      const result =
+        compressionPreview && compressionPreview.originalBytes === file.size && !compressing
+          ? compressionPreview
+          : await compressFileForUpload(file, compressionMode);
+      const uploadFile = result.file;
+
+      const form = new FormData();
+      form.append("title", title.trim() || file.name);
+      form.append("document_type", documentType);
+      form.append("description", description.trim());
+      if (sourceDate) form.append("source_date", sourceDate);
+      form.append("file", uploadFile);
+
       const uploaded = await documentsApi.upload<DocumentRow>(form, token);
-      setDocuments((curr) => [uploaded, ...curr.filter((d) => d.id !== uploaded.id)]);
+      const normalized: DocumentRow = {
+        ...uploaded,
+        status: uploaded.status || "uploaded"
+      };
+      setDocuments((curr) => [normalized, ...curr.filter((d) => d.id !== normalized.id)]);
       resetUploadModal();
-      setSuccessMsg(`Saved "${uploaded.title}" to your vault.`);
+
+      const serverSaved = normalized.analysis_handoff?.compression?.saved_bytes ?? 0;
+      const totalSaved = result.savedBytes + serverSaved;
+      if (totalSaved > 0 && file.size > 0) {
+        const totalPct = Math.round((totalSaved / file.size) * 100);
+        setSuccessMsg(
+          `Saved "${normalized.title}" (${formatFileSize(file.size)} → ${formatFileSize(normalized.size_bytes)}, ${totalPct}% smaller).`
+        );
+      } else {
+        setSuccessMsg(`Saved "${normalized.title}" to your vault.`);
+      }
     } catch {
       setErrorMsg("Upload failed. Use PDF, PNG, JPG, WEBP, DOC, or DOCX under 20 MB.");
     } finally {
@@ -487,6 +603,15 @@ export default function DocumentsPage() {
                     <button
                       className="grid h-8 w-8 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-claro-ink"
                       type="button"
+                      onClick={() => openEditModal(doc)}
+                      aria-label={`Edit ${doc.title}`}
+                      title="Edit details"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden />
+                    </button>
+                    <button
+                      className="grid h-8 w-8 place-items-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-claro-ink"
+                      type="button"
                       onClick={() => downloadDocument(doc)}
                       aria-label={`Download ${doc.title}`}
                       title="Download"
@@ -572,6 +697,15 @@ export default function DocumentsPage() {
                   <button
                     className="grid h-9 w-9 place-items-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-claro-ink"
                     type="button"
+                    onClick={() => openEditModal(doc)}
+                    aria-label={`Edit ${doc.title}`}
+                    title="Edit details"
+                  >
+                    <Pencil className="h-4 w-4" aria-hidden />
+                  </button>
+                  <button
+                    className="grid h-9 w-9 place-items-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-claro-ink"
+                    type="button"
                     onClick={() => downloadDocument(doc)}
                     aria-label={`Download ${doc.title}`}
                   >
@@ -589,7 +723,7 @@ export default function DocumentsPage() {
       </p>
 
       {/* Focused Upload Modal */}
-      <Modal title="Add a health document" open={uploadOpen} onClose={resetUploadModal}>
+      <Modal title="Add a health document" open={uploadOpen} onClose={resetUploadModal} size="lg">
         <form className="space-y-4" onSubmit={submitUpload}>
           <button
             className={cn(
@@ -606,7 +740,7 @@ export default function DocumentsPage() {
               {file ? file.name : "Choose PDF, image, DOC, or DOCX"}
             </span>
             <span className="mt-0.5 text-xs text-slate-500">
-              {file ? `${formatBytes(file.size)} · Click to change file` : "Up to 20 MB"}
+              {file ? `${formatFileSize(file.size)} · Click to change file` : "Up to 20 MB · Auto-compressed for storage"}
             </span>
           </button>
           <input
@@ -618,12 +752,64 @@ export default function DocumentsPage() {
               const picked = e.target.files?.[0];
               if (picked) {
                 setFile(picked);
+                setDocumentType(detectDocType(picked.name));
                 if (!title) {
                   setTitle(picked.name.replace(/\.[^/.]+$/, "").replaceAll("_", " ").replaceAll("-", " ").trim());
                 }
+                const dateMatch = picked.name.match(/(\d{4}-\d{2}-\d{2})/);
+                if (dateMatch && !sourceDate) setSourceDate(dateMatch[1]);
               }
             }}
           />
+
+          {/* File Compression Controls */}
+          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                <Minimize2 className="h-3.5 w-3.5 text-claro-mint" aria-hidden />
+                Storage compression
+              </p>
+              <div className="inline-flex rounded-lg bg-white p-0.5 ring-1 ring-slate-200">
+                {(
+                  [
+                    { id: "balanced", label: "Balanced" },
+                    { id: "compact", label: "Compact" },
+                    { id: "original", label: "Original" }
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCompressionMode(opt.id)}
+                    className={cn(
+                      "rounded-md px-2.5 py-1 text-[11px] font-semibold transition",
+                      compressionMode === opt.id
+                        ? "bg-claro-ink text-white"
+                        : "text-slate-600 hover:text-claro-ink"
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="mt-2 text-[11px] leading-5 text-slate-600">
+              {!file ? (
+                "Images are converted to tiny WebP/JPEG right in your browser; PDF and DOCX files are losslessly optimized on the server."
+              ) : compressing ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                  Checking compression savings...
+                </span>
+              ) : compressionPreview?.wasCompressed ? (
+                <span className="font-medium text-emerald-700">
+                  {formatFileSize(compressionPreview.originalBytes)} → {formatFileSize(compressionPreview.compressedBytes)} ({compressionPreview.note})
+                </span>
+              ) : (
+                compressionPreview?.note || "Ready to upload."
+              )}
+            </p>
+          </div>
 
           <div>
             <p className="mb-2 text-xs font-semibold text-slate-600">Document type</p>
@@ -689,7 +875,7 @@ export default function DocumentsPage() {
             <button
               className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
               type="submit"
-              disabled={uploading || !file}
+              disabled={uploading || compressing || !file}
             >
               {uploading ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Upload className="h-4 w-4" aria-hidden />}
               {uploading ? "Uploading..." : "Save to vault"}
@@ -698,28 +884,141 @@ export default function DocumentsPage() {
         </form>
       </Modal>
 
-      {/* Details Drawer */}
-      <Drawer title="Document Details" open={Boolean(selectedDocument)} onClose={() => setSelectedDocId(null)}>
+      {/* Edit Document Modal */}
+      <Modal
+        title="Edit document details"
+        open={Boolean(editTarget)}
+        onClose={() => setEditTarget(null)}
+        size="lg"
+      >
+        <form className="space-y-4" onSubmit={submitEdit}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block text-xs font-semibold text-slate-600">
+              Title
+              <input
+                required
+                className="mt-1.5 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+              />
+            </label>
+            <label className="block text-xs font-semibold text-slate-600">
+              Document date (optional)
+              <input
+                className="mt-1.5 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
+                type="date"
+                value={editSourceDate}
+                onChange={(e) => setEditSourceDate(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <div>
+            <p className="mb-2 text-xs font-semibold text-slate-600">Document type</p>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {DOCUMENT_TYPES.map((type) => (
+                <button
+                  key={type.value}
+                  type="button"
+                  onClick={() => setEditType(type.value)}
+                  className={cn(
+                    "min-h-10 rounded-xl border px-3 text-xs font-semibold transition",
+                    editType === type.value
+                      ? "border-claro-blue bg-blue-50 text-claro-blue"
+                      : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                  )}
+                >
+                  {type.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="block text-xs font-semibold text-slate-600">
+            Notes (optional)
+            <textarea
+              className="mt-1.5 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none focus:border-claro-blue focus:ring-2 focus:ring-blue-100"
+              rows={3}
+              placeholder="Clinic name, doctor, or quick context..."
+              value={editDescription}
+              onChange={(e) => setEditDescription(e.target.value)}
+            />
+          </label>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              className="min-h-10 rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              type="button"
+              onClick={() => setEditTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-claro-blue px-5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              type="submit"
+              disabled={savingEdit}
+            >
+              {savingEdit ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <CheckCircle2 className="h-4 w-4" aria-hidden />}
+              {savingEdit ? "Saving..." : "Save changes"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Centered Document Details Modal */}
+      <Modal
+        title="Document Details"
+        open={Boolean(selectedDocument)}
+        onClose={() => setSelectedDocId(null)}
+        size="lg"
+      >
         {selectedDocument ? (
           <div className="space-y-5">
-            <div>
-              <div className="flex items-start justify-between gap-3">
-                <h2 className="text-lg font-semibold text-claro-ink">{selectedDocument.title}</h2>
-                <StatusPill status={selectedDocument.status} />
-              </div>
-              <p className="mt-1 text-xs text-slate-500">{selectedDocument.original_filename}</p>
-              {selectedDocument.description ? (
-                <p className="mt-3 rounded-xl bg-slate-50 p-3 text-sm leading-6 text-slate-700">
-                  {selectedDocument.description}
+            <div className="flex items-start gap-3.5">
+              {(() => {
+                const meta = getTypeMeta(selectedDocument.document_type);
+                const Icon = meta.icon;
+                return (
+                  <span className={cn("grid h-12 w-12 shrink-0 place-items-center rounded-2xl", meta.color)}>
+                    <Icon className="h-6 w-6" aria-hidden />
+                  </span>
+                );
+              })()}
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <h2 className="text-lg font-semibold leading-snug text-claro-ink">
+                    {selectedDocument.title}
+                  </h2>
+                  <StatusPill status={selectedDocument.status} />
+                </div>
+                <p className="mt-1 truncate text-xs text-slate-500">
+                  {selectedDocument.original_filename}
                 </p>
-              ) : null}
+              </div>
             </div>
 
-            <dl className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm">
+            {selectedDocument.description ? (
+              <p className="rounded-xl bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
+                {selectedDocument.description}
+              </p>
+            ) : null}
+
+            <dl className="grid gap-3 rounded-2xl border border-slate-200 bg-slate-50/80 p-4 text-sm sm:grid-cols-2">
               <DetailRow label="Category" value={getTypeMeta(selectedDocument.document_type).label} />
-              <DetailRow label="Document date" value={selectedDocument.source_date ? formatLocalDate(selectedDocument.source_date) : "Not added"} />
-              <DetailRow label="File size" value={formatBytes(selectedDocument.size_bytes)} />
+              <DetailRow
+                label="Document date"
+                value={selectedDocument.source_date ? formatLocalDate(selectedDocument.source_date) : "Not added"}
+              />
+              <DetailRow label="Stored size" value={formatFileSize(selectedDocument.size_bytes)} />
               <DetailRow label="Uploaded" value={formatLocalDate(selectedDocument.created_at)} />
+              {(selectedDocument.analysis_handoff?.compression?.saved_bytes ?? 0) > 0 ? (
+                <div className="sm:col-span-2">
+                  <DetailRow
+                    label="Storage saved"
+                    value={`${formatFileSize(selectedDocument.analysis_handoff.compression?.saved_bytes ?? 0)} (${selectedDocument.analysis_handoff.compression?.saved_percent ?? 0}% lossless)`}
+                  />
+                </div>
+              ) : null}
             </dl>
 
             {selectedDocument.failure_reason ? (
@@ -728,10 +1027,11 @@ export default function DocumentsPage() {
               </div>
             ) : null}
 
-            <div className="grid gap-2.5">
-              {selectedDocument.document_type === "lab_report" || selectedDocument.document_type === "prescription" ? (
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {selectedDocument.document_type === "lab_report" ||
+              selectedDocument.document_type === "prescription" ? (
                 <button
-                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-claro-blue px-4 text-sm font-semibold text-white hover:bg-blue-700"
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-claro-blue px-4 text-sm font-semibold text-white hover:bg-blue-700 sm:col-span-2"
                   type="button"
                   onClick={() => analyzeDocument(selectedDocument)}
                 >
@@ -742,10 +1042,22 @@ export default function DocumentsPage() {
               <button
                 className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
                 type="button"
-                onClick={() => setPreviewDoc(selectedDocument)}
+                onClick={() => {
+                  const doc = selectedDocument;
+                  setSelectedDocId(null);
+                  setPreviewDoc(doc);
+                }}
               >
                 <Eye className="h-4 w-4" aria-hidden />
                 Preview original file
+              </button>
+              <button
+                className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                type="button"
+                onClick={() => openEditModal(selectedDocument)}
+              >
+                <Pencil className="h-4 w-4" aria-hidden />
+                Edit details
               </button>
               <button
                 className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50"
@@ -766,7 +1078,7 @@ export default function DocumentsPage() {
             </div>
           </div>
         ) : null}
-      </Drawer>
+      </Modal>
 
       {/* Authenticated PDF / Image Preview Drawer */}
       <DocumentPreviewDrawer
@@ -822,7 +1134,8 @@ function FilterChip({
   );
 }
 
-function StatusPill({ status }: { status: string }) {
+function StatusPill({ status }: { status?: string | null }) {
+  const safeStatus = (status || "uploaded").trim() || "uploaded";
   const map: Record<string, { label: string; cls: string }> = {
     analyzed: { label: "Analyzed", cls: "bg-emerald-50 text-emerald-700" },
     failed: { label: "Needs retry", cls: "bg-rose-50 text-rose-700" },
@@ -831,7 +1144,7 @@ function StatusPill({ status }: { status: string }) {
     queued: { label: "Queued", cls: "bg-blue-50 text-claro-blue" },
     uploaded: { label: "Stored", cls: "bg-slate-100 text-slate-600" }
   };
-  const info = map[status] ?? { label: status.replaceAll("_", " "), cls: "bg-slate-100 text-slate-600" };
+  const info = map[safeStatus] ?? { label: safeStatus.replaceAll("_", " "), cls: "bg-slate-100 text-slate-600" };
   return <span className={cn("inline-flex shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold", info.cls)}>{info.label}</span>;
 }
 

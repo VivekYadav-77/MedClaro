@@ -30,9 +30,17 @@ class MedicalDocumentViewSet(ModelViewSet):
             return DocumentStatusSerializer
         return MedicalDocumentSerializer
 
-    def perform_create(self, serializer):
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         document = serializer.save()
-        self._audit(document, self.request.user, "uploaded", "Document uploaded.")
+        self._audit(document, request.user, "uploaded", "Document uploaded.")
+        read_data = MedicalDocumentSerializer(document, context={"request": request}).data
+        return Response(read_data, status=status.HTTP_201_CREATED)
+
+    def perform_update(self, serializer):
+        document = serializer.save()
+        self._audit(document, self.request.user, "updated", "Document details updated.")
 
     def destroy(self, request, *args, **kwargs):
         document = self.get_object()
