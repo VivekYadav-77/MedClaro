@@ -1,4 +1,3 @@
-from django.contrib import admin
 from django.urls import include, path
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
@@ -18,9 +17,9 @@ def health_check(_request):
 
 
 urlpatterns = [
-    path("admin/", admin.site.urls),
     path("api/v1/health/", health_check, name="health-check"),
     path("api/v1/accounts/", include("accounts.urls")),
+    path("api/v1/admin/", include("admin_panel.urls")),
     path("api/v1/profiles/", include("health_profiles.urls")),
     path("api/v1/documents/", include("documents.urls")),
     path("api/v1/report-analyses/", include("report_analysis.urls")),

@@ -2,7 +2,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -56,21 +56,21 @@ from .services import (
 
 
 class EcosystemStrategyView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get(self, request):
         return Response(build_ecosystem_strategy(request.user))
 
 
 class EcosystemStatusView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get(self, request):
         return Response(build_live_ecosystem_status(request.user))
 
 
 class RoadmapView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get(self, request):
         records = ensure_roadmap(request.user)
@@ -384,7 +384,7 @@ class WearableStrategyView(APIView):
 
 
 class IntegrationBoundaryView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get(self, _request):
         records = ensure_integration_boundaries()
@@ -393,18 +393,18 @@ class IntegrationBoundaryView(APIView):
 
 class PartnerConnectionListCreateView(ListCreateAPIView):
     serializer_class = PartnerConnectionSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get_queryset(self):
-        return PartnerConnection.objects.filter(owner=self.request.user)
+        return PartnerConnection.objects.all()
 
 
 class PartnerConnectionDetailView(RetrieveUpdateDestroyAPIView):
     serializer_class = PartnerConnectionSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     def get_queryset(self):
-        return PartnerConnection.objects.filter(owner=self.request.user)
+        return PartnerConnection.objects.all()
 
     def perform_destroy(self, instance):
         audit_ecosystem(
@@ -420,5 +420,8 @@ class EcosystemAuditEventListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        events = EcosystemAuditEvent.objects.filter(owner=request.user)[:40]
+        qs = EcosystemAuditEvent.objects.filter(owner=request.user)
+        if not request.user.is_staff:
+            qs = qs.exclude(module__startswith="partner_")
+        events = qs[:40]
         return Response(EcosystemAuditEventSerializer(events, many=True).data)

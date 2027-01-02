@@ -60,6 +60,8 @@ class UserSerializer(serializers.ModelSerializer):
             "phone_number",
             "bio",
             "timezone",
+            "is_staff",
+            "is_superuser",
             "date_joined",
             "last_login",
             "account_updated_at",

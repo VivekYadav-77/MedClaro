@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  Activity,
   AlertCircle,
   ArrowRight,
   BookOpen,
@@ -12,7 +13,6 @@ import {
   HeartPulse,
   ShieldCheck,
   Sparkles,
-  Stethoscope,
   Syringe,
   Watch
 } from "lucide-react";
@@ -24,7 +24,7 @@ import { InsuranceTab } from "@/components/care/insurance-tab";
 import { SecondOpinionTab } from "@/components/care/second-opinion-tab";
 import { WomensHealthTab } from "@/components/care/womens-health-tab";
 import { EducationTab } from "@/components/care/education-tab";
-import { IntegrationsTab } from "@/components/care/integrations-tab";
+import { WearablesTab } from "@/components/care/integrations-tab";
 import { documentsApi, profilesApi } from "@/lib/api";
 import {
   futureApi,
@@ -33,8 +33,6 @@ import {
   type EcosystemAuditEvent,
   type EducationItem,
   type InsurancePolicy,
-  type PartnerBoundary,
-  type PartnerConnection,
   type PreventiveOverview,
   type SecondOpinionRequest,
   type VaccinationRecord,
@@ -53,7 +51,7 @@ type CareTabKey =
   | "second-opinion"
   | "womens-health"
   | "education"
-  | "integrations";
+  | "wearables";
 
 const VALID_TABS = new Set<CareTabKey>([
   "overview",
@@ -63,18 +61,21 @@ const VALID_TABS = new Set<CareTabKey>([
   "second-opinion",
   "womens-health",
   "education",
-  "integrations"
+  "wearables"
 ]);
+
+function normalizeTab(raw: string | null): CareTabKey {
+  if (raw === "integrations") return "wearables";
+  if (raw && VALID_TABS.has(raw as CareTabKey)) return raw as CareTabKey;
+  return "overview";
+}
 
 function CareCenterContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { token, isReady, isSignedIn } = useSession();
 
-  const initialParam = searchParams.get("tab") as CareTabKey | null;
-  const [tab, setTab] = useState<CareTabKey>(
-    initialParam && VALID_TABS.has(initialParam) ? initialParam : "overview"
-  );
+  const [tab, setTab] = useState<CareTabKey>(() => normalizeTab(searchParams.get("tab")));
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [showWomensTab, setShowWomensTab] = useState(true);
@@ -89,17 +90,13 @@ function CareCenterContent() {
   const [education, setEducation] = useState<EducationItem[]>([]);
   const [wearableStrategy, setWearableStrategy] = useState<WearableStrategy | null>(null);
   const [wearableSummaries, setWearableSummaries] = useState<WearableDailySummary[]>([]);
-  const [boundaries, setBoundaries] = useState<PartnerBoundary[]>([]);
-  const [partnerConnections, setPartnerConnections] = useState<PartnerConnection[]>([]);
   const [auditEvents, setAuditEvents] = useState<EcosystemAuditEvent[]>([]);
   const [docs, setDocs] = useState<VaultDocOption[]>([]);
 
   useEffect(() => {
-    const param = searchParams.get("tab") as CareTabKey | null;
-    if (param && VALID_TABS.has(param)) {
-      setTab(param);
-      if (param === "womens-health") setShowWomensTab(true);
-    }
+    const next = normalizeTab(searchParams.get("tab"));
+    setTab(next);
+    if (next === "womens-health") setShowWomensTab(true);
   }, [searchParams]);
 
   const loadAll = useCallback(async (authToken: string) => {
@@ -114,8 +111,6 @@ function CareCenterContent() {
       edu,
       ws,
       wsList,
-      bnd,
-      pConns,
       audits,
       vaultDocs,
       profile
@@ -130,8 +125,6 @@ function CareCenterContent() {
       futureApi.listEducation(authToken),
       futureApi.wearableStrategy(authToken),
       futureApi.listWearableSummaries(authToken),
-      futureApi.listPartnerBoundaries(authToken),
-      futureApi.listPartnerConnections(authToken),
       futureApi.auditEvents(authToken),
       documentsApi.list<VaultDocOption[]>(authToken),
       profilesApi.current<{ gender?: string } | null>(authToken)
@@ -147,8 +140,6 @@ function CareCenterContent() {
     if (edu.status === "fulfilled") setEducation(edu.value);
     if (ws.status === "fulfilled") setWearableStrategy(ws.value);
     if (wsList.status === "fulfilled") setWearableSummaries(wsList.value);
-    if (bnd.status === "fulfilled") setBoundaries(bnd.value);
-    if (pConns.status === "fulfilled") setPartnerConnections(pConns.value);
     if (audits.status === "fulfilled") setAuditEvents(audits.value);
     if (vaultDocs.status === "fulfilled") setDocs(vaultDocs.value);
     if (profile.status === "fulfilled" && profile.value?.gender === "male") {
@@ -213,7 +204,7 @@ function CareCenterContent() {
       ? [{ key: "womens-health" as CareTabKey, label: "Women's Health", count: womensHealth.length }]
       : []),
     { key: "education", label: "Education" },
-    { key: "integrations", label: "Wearables & Partners" }
+    { key: "wearables", label: "Wearables" }
   ];
 
   return (
@@ -224,7 +215,7 @@ function CareCenterContent() {
           <p className="text-sm font-medium text-claro-mint">Preventive &amp; Personal Care</p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight text-claro-ink">Care Center</h1>
           <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-600">
-            Appointments, vaccinations, insurance, second-opinion packets, health learning, wearables, and partner consents — all connected to your Health Hub, Timeline, and Medical Vault.
+            Appointments, vaccinations, insurance, second-opinion packets, health learning, and wearable summaries — all connected to your Health Hub, Timeline, and Medical Vault.
           </p>
         </div>
 
@@ -266,7 +257,6 @@ function CareCenterContent() {
       {/* Overview Tab */}
       {tab === "overview" ? (
         <div className="space-y-6">
-          {/* Quick Metric Tiles */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <QuickTile
               icon={CalendarClock}
@@ -294,11 +284,10 @@ function CareCenterContent() {
               tone="bg-indigo-50 text-indigo-600"
               label="Wearable days logged"
               value={overview?.counts.wearable_summaries ?? 0}
-              onClick={() => selectTab("integrations")}
+              onClick={() => selectTab("wearables")}
             />
           </div>
 
-          {/* Preventive Checklist */}
           <CareCard className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -360,7 +349,6 @@ function CareCenterContent() {
             </div>
           </CareCard>
 
-          {/* Recommended Education */}
           {overview?.recommended_education?.length ? (
             <CareCard className="space-y-3">
               <div className="flex items-center justify-between">
@@ -396,11 +384,10 @@ function CareCenterContent() {
             </CareCard>
           ) : null}
 
-          {/* Related Ecosystem Shortcuts */}
           <div className="grid gap-3 sm:grid-cols-3">
             <ShortcutCard href="/daily" icon={HeartPulse} title="Nutrition, Fitness & Mood" desc="Plans & mental wellness check-ins" />
             <ShortcutCard href="/documents" icon={ShieldCheck} title="Expanded Vault Types" desc="MRI, CT, bills & vaccine certificates" />
-            <ShortcutCard href="/future" icon={Stethoscope} title="Ecosystem Status" desc="Live status of all 15 modules" />
+            <ShortcutCard href="/trends" icon={Activity} title="Timeline & Trends" desc="View longitudinal health history" />
           </div>
         </div>
       ) : null}
@@ -430,13 +417,11 @@ function CareCenterContent() {
       {tab === "education" ? (
         <EducationTab token={token} items={education} onRefresh={refresh} onBanner={setBanner} />
       ) : null}
-      {tab === "integrations" ? (
-        <IntegrationsTab
+      {tab === "wearables" ? (
+        <WearablesTab
           token={token}
           wearableStrategy={wearableStrategy}
           wearableSummaries={wearableSummaries}
-          boundaries={boundaries}
-          partnerConnections={partnerConnections}
           auditEvents={auditEvents}
           onRefresh={refresh}
           onBanner={setBanner}

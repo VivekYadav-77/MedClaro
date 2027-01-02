@@ -36,10 +36,21 @@ class FutureModulesApiTests(APITestCase):
             email="other@example.com",
             password="test-password-123",
         )
+        self.admin = User.objects.create_user(
+            username="future-admin",
+            email="future-admin@example.com",
+            password="test-password-123",
+            is_staff=True,
+        )
         token = Token.objects.create(user=self.user)
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
 
-    def test_strategy_includes_roadmap_and_extension_rules(self):
+    def test_strategy_requires_admin_and_includes_roadmap_rules(self):
+        denied = self.client.get("/api/v1/future-modules/strategy/")
+        self.assertEqual(denied.status_code, 403)
+
+        admin_token = Token.objects.create(user=self.admin)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {admin_token.key}")
         response = self.client.get("/api/v1/future-modules/strategy/")
 
         self.assertEqual(response.status_code, 200)
@@ -262,8 +273,8 @@ class FutureModulesApiTests(APITestCase):
         self.assertTrue(state.data["is_saved"])
         self.assertTrue(state.data["is_read"])
 
-    def test_partner_connection_and_preventive_overview(self):
-        conn = self.client.post(
+    def test_partner_connection_blocked_for_common_user_and_preventive_overview_works(self):
+        denied = self.client.post(
             "/api/v1/future-modules/partner-connections/",
             {
                 "partner_type": "pharmacy",
@@ -272,20 +283,28 @@ class FutureModulesApiTests(APITestCase):
             },
             format="json",
         )
-        self.assertEqual(conn.status_code, 201)
-        self.assertEqual(PartnerConnection.objects.filter(owner=self.user).count(), 1)
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(PartnerConnection.objects.filter(owner=self.user).count(), 0)
 
         prev = self.client.get("/api/v1/future-modules/preventive-overview/")
         self.assertEqual(prev.status_code, 200)
         self.assertIn("checklist", prev.data)
         self.assertIn("counts", prev.data)
-        self.assertEqual(prev.data["counts"]["partner_connections"], 1)
+        self.assertNotIn("partner_connections", prev.data["counts"])
 
+        self.assertEqual(self.client.get("/api/v1/future-modules/status/").status_code, 403)
+
+        admin_token = Token.objects.create(user=self.admin)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {admin_token.key}")
         status_res = self.client.get("/api/v1/future-modules/status/")
         self.assertEqual(status_res.status_code, 200)
         self.assertGreaterEqual(len(status_res.data["modules"]), 15)
 
-    def test_integration_boundaries_document_partner_consent(self):
+    def test_integration_boundaries_require_admin_and_document_partner_consent(self):
+        self.assertEqual(self.client.get("/api/v1/future-modules/integration-boundaries/").status_code, 403)
+
+        admin_token = Token.objects.create(user=self.admin)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {admin_token.key}")
         response = self.client.get("/api/v1/future-modules/integration-boundaries/")
 
         self.assertEqual(response.status_code, 200)

@@ -25,6 +25,8 @@ export type SessionUser = {
   phone_number?: string;
   bio?: string;
   timezone?: string;
+  is_staff?: boolean;
+  is_superuser?: boolean;
   date_joined?: string;
   last_login?: string | null;
   account_updated_at?: string | null;
@@ -177,4 +179,8 @@ export function getUserFirstName(user?: SessionUser | null): string {
   if (user.first_name?.trim()) return user.first_name.trim();
   if (user.display_name?.trim()) return user.display_name.trim().split(/\s+/)[0] ?? "";
   return user.username?.trim() ?? "";
+}
+
+export function isAdminUser(user?: SessionUser | null): boolean {
+  return Boolean(user?.is_staff || user?.is_superuser);
 }

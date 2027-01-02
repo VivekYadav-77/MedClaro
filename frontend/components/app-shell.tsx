@@ -9,16 +9,15 @@ import {
   HeartPulse,
   Home,
   Languages,
-  LifeBuoy,
   LogOut,
   Menu,
   Pill,
   QrCode,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
   Stethoscope,
-  TestTube2,
   Type,
   UserCog,
   UserRound,
@@ -34,7 +33,7 @@ import { StatusBadge, Tooltip } from "@/components/design-system";
 import { UserAvatar } from "@/components/user-avatar";
 import { useAccessibilityPreferences } from "@/lib/accessibility";
 import { apiGet } from "@/lib/api";
-import { getUserDisplayName, getUserFirstName, useSession } from "@/lib/session";
+import { getUserDisplayName, getUserFirstName, isAdminUser, useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
 
 type NavItem = {
@@ -60,10 +59,10 @@ const primaryNavItems: NavItem[] = [
 const secondaryNavItems: NavItem[] = [
   { href: "/account", label: "Account", icon: UserCog },
   { href: "/accessibility", label: "Settings", icon: Settings },
-  { href: "/medical-disclaimer", label: "Help & Safety", icon: CircleHelp },
-  { href: "/future", label: "Future Ecosystem", icon: LifeBuoy },
-  { href: "/readiness", label: "Release Readiness", icon: TestTube2 }
+  { href: "/medical-disclaimer", label: "Help & Safety", icon: CircleHelp }
 ];
+
+const adminNavItem: NavItem = { href: "/admin", label: "Admin Panel", icon: Shield };
 
 const mobileNavItems = primaryNavItems.slice(0, 5);
 const seniorNavHrefs = new Set(["/hub", "/reports", "/prescriptions", "/family", "/accessibility"]);
@@ -94,11 +93,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 export function SideNav() {
   const pathname = usePathname();
   const { preference } = useAccessibilityPreferences();
-  const { token } = useSession();
+  const { token, user } = useSession();
   const [inviteBadge, setInviteBadge] = useState(0);
   const navItems = preference.senior_mode
     ? primaryNavItems.filter((item) => seniorNavHrefs.has(item.href))
     : primaryNavItems;
+  const visibleSecondary = isAdminUser(user) ? [...secondaryNavItems, adminNavItem] : secondaryNavItems;
 
   useEffect(() => {
     if (!token) {
@@ -136,8 +136,8 @@ export function SideNav() {
           </NavSection>
 
           <NavSection title="Secondary">
-            {secondaryNavItems.map((item) => (
-              <NavLink item={item} key={item.href} active={pathname === item.href} compact />
+            {visibleSecondary.map((item) => (
+              <NavLink item={item} key={item.href} active={pathname === item.href || (item.href === "/admin" && pathname.startsWith("/admin"))} compact />
             ))}
           </NavSection>
         </nav>
@@ -341,6 +341,17 @@ function AccountMenu() {
               <Settings className="h-4 w-4 text-slate-500" aria-hidden />
               Access &amp; language
             </Link>
+            {isAdminUser(user) ? (
+              <Link
+                role="menuitem"
+                href="/admin"
+                onClick={() => setOpen(false)}
+                className="flex min-h-10 items-center gap-2.5 rounded-xl px-3 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-50"
+              >
+                <Shield className="h-4 w-4" aria-hidden />
+                Admin Panel
+              </Link>
+            ) : null}
           </div>
 
           <div className="border-t border-slate-100 p-1.5">
@@ -367,9 +378,11 @@ function AccountMenu() {
 function MobileMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
   const pathname = usePathname();
   const { preference } = useAccessibilityPreferences();
+  const { user } = useSession();
   const navItems = preference.senior_mode
     ? primaryNavItems.filter((item) => seniorNavHrefs.has(item.href))
     : primaryNavItems;
+  const visibleSecondary = isAdminUser(user) ? [...secondaryNavItems, adminNavItem] : secondaryNavItems;
 
   if (!open) return null;
 
@@ -393,7 +406,7 @@ function MobileMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
             ))}
           </NavSection>
           <NavSection title="Secondary">
-            {secondaryNavItems.map((item) => (
+            {visibleSecondary.map((item) => (
               <MobileMenuLink item={item} key={item.href} active={pathname === item.href} onClose={onClose} />
             ))}
           </NavSection>

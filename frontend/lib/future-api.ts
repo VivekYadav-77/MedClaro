@@ -217,7 +217,6 @@ export type PreventiveOverview = {
     womens_health_records: number;
     child_profiles: number;
     wearable_summaries: number;
-    partner_connections: number;
   };
   recommended_education: EducationItem[];
   safety_note: string;
@@ -247,8 +246,6 @@ export type EcosystemStatus = {
 export const futureApi = {
   preventiveOverview: (token: string) =>
     apiGet<PreventiveOverview>("/future-modules/preventive-overview/", token),
-  status: (token: string) =>
-    apiGet<EcosystemStatus>("/future-modules/status/", token),
   auditEvents: (token: string) =>
     apiGet<EcosystemAuditEvent[]>("/future-modules/audit-events/", token),
 
@@ -361,15 +358,5 @@ export const futureApi = {
       "/future-modules/wearables/summaries/import-csv/",
       { method: "POST", token, body: fd }
     );
-  },
-  listPartnerBoundaries: (token: string) =>
-    apiGet<PartnerBoundary[]>("/future-modules/integration-boundaries/", token),
-  listPartnerConnections: (token: string) =>
-    apiGet<PartnerConnection[]>("/future-modules/partner-connections/", token),
-  createPartnerConnection: (body: unknown, token: string) =>
-    apiJson<PartnerConnection>("/future-modules/partner-connections/", { method: "POST", token, body }),
-  updatePartnerConnection: (id: number, body: unknown, token: string) =>
-    apiJson<PartnerConnection>(`/future-modules/partner-connections/${id}/`, { method: "PATCH", token, body }),
-  deletePartnerConnection: (id: number, token: string) =>
-    apiJson<null>(`/future-modules/partner-connections/${id}/`, { method: "DELETE", token })
+  }
 };

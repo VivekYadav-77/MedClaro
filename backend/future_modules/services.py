@@ -219,7 +219,7 @@ ROADMAP_BLUEPRINT = [
         "dependencies": ["document_vault", "permission_model"],
         "profile_connections": ["emergency_profile", "doctor_summaries"],
         "timeline_event_types": ["doctor_summary"],
-        "release_notes": ["Consent ledger & instant revoke live; direct EHR sync awaits partner API credentials."],
+        "release_notes": ["Admin-only future scope — not visible or accessible to common users. Direct EHR sync awaits partner API credentials."],
     },
     {
         "module_key": FutureModuleRoadmap.ModuleKey.PHARMACY,
@@ -229,7 +229,7 @@ ROADMAP_BLUEPRINT = [
         "dependencies": ["medication_intelligence", "permission_model"],
         "profile_connections": ["allergies", "medications"],
         "timeline_event_types": ["prescription"],
-        "release_notes": ["Medication-only consent ledger live; automated refill API awaits partner credentials."],
+        "release_notes": ["Admin-only future scope — not visible or accessible to common users. Automated refill API awaits partner credentials."],
     },
 ]
 
@@ -1279,7 +1279,6 @@ def build_preventive_overview(owner) -> dict:
             "womens_health_records": WomensHealthRecord.objects.filter(owner=owner).count(),
             "child_profiles": ChildGrowthProfile.objects.filter(owner=owner).count(),
             "wearable_summaries": WearableDailySummary.objects.filter(owner=owner).count(),
-            "partner_connections": PartnerConnection.objects.filter(owner=owner, status=PartnerConnection.Status.ACTIVE).count(),
         },
         "recommended_education": recommended_edu,
         "safety_note": "Preventive prompts are educational reminders for discussion with a qualified clinician.",
@@ -1323,9 +1322,9 @@ def build_live_ecosystem_status(owner) -> dict:
         "vault_expansion": "/documents",
         "second_opinion": "/care?tab=second-opinion",
         "education": "/care?tab=education",
-        "wearables": "/care?tab=integrations",
-        "hospitals": "/care?tab=integrations",
-        "pharmacy": "/care?tab=integrations",
+        "wearables": "/care?tab=wearables",
+        "hospitals": "/admin/future-scope",
+        "pharmacy": "/admin/future-scope",
         "nutrition": "/daily",
         "fitness": "/daily",
         "mental_wellness": "/daily",

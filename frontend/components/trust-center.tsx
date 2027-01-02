@@ -180,7 +180,7 @@ const DATA_CATEGORIES = [
   },
   {
     title: "Care Center & preventive records",
-    items: "Vaccinations, doctor appointments, insurance policy metadata, second-opinion packets, optional women's health entries, child growth profiles, wearable daily summaries, and partner consent records."
+    items: "Vaccinations, doctor appointments, insurance policy metadata, second-opinion packets, optional women's health entries, child growth profiles, and wearable daily summaries."
   },
   {
     title: "Sharing & accessibility settings",

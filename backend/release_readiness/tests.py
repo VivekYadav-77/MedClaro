@@ -28,7 +28,18 @@ class ReleaseReadinessApiTests(APITestCase):
 
         self.assertIn(response.status_code, [401, 403])
 
+    def test_release_readiness_plan_requires_admin(self):
+        self.assertEqual(self.client.get("/api/v1/release-readiness/plan/").status_code, 403)
+
     def test_release_readiness_plan_includes_required_deliverables(self):
+        admin_user = User.objects.create_user(
+            username="release-admin",
+            email="release-admin@example.com",
+            password="test-password-123",
+            is_staff=True,
+        )
+        admin_token = Token.objects.create(user=admin_user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {admin_token.key}")
         response = self.client.get("/api/v1/release-readiness/plan/")
 
         self.assertEqual(response.status_code, 200)
