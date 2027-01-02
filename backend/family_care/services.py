@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from ai_services.gemini_config import GEMINI_MODULES
 from daily_health.models import JournalEntry, LifestylePlan, SymptomLog
 from daily_health.services import compute_weekly_progress
+from documents.models import MedicalDocument
 from health_profiles.models import HealthProfile
 from health_trends.models import TrendInsight
 from medication_intelligence.models import Medication, MedicationWarning
@@ -90,6 +91,8 @@ ROLE_DEFAULT_PERMISSIONS = {
         PermissionGrant.Permission.MEDICATIONS,
         PermissionGrant.Permission.SYMPTOMS,
         PermissionGrant.Permission.JOURNAL,
+        PermissionGrant.Permission.CARE_SCHEDULE,
+        PermissionGrant.Permission.WEARABLES,
         PermissionGrant.Permission.DOCTOR_SUMMARY,
         PermissionGrant.Permission.EMERGENCY_PROFILE,
     ],
@@ -110,12 +113,15 @@ ROLE_DEFAULT_PERMISSIONS = {
         PermissionGrant.Permission.TRENDS,
         PermissionGrant.Permission.MEDICATIONS,
         PermissionGrant.Permission.SYMPTOMS,
+        PermissionGrant.Permission.CARE_SCHEDULE,
         PermissionGrant.Permission.DOCTOR_SUMMARY,
     ],
     FamilyMembership.Role.CAREGIVER: [
         PermissionGrant.Permission.PROFILE,
         PermissionGrant.Permission.MEDICATIONS,
         PermissionGrant.Permission.SYMPTOMS,
+        PermissionGrant.Permission.CARE_SCHEDULE,
+        PermissionGrant.Permission.WEARABLES,
         PermissionGrant.Permission.EMERGENCY_PROFILE,
     ],
     FamilyMembership.Role.EMERGENCY_CONTACT: [
@@ -610,7 +616,13 @@ def archive_circle(circle: FamilyCircle, actor) -> FamilyCircle:
 def get_circle_audit_events(circle: FamilyCircle, category: str = "all"):
     qs = circle.audit_events.all().order_by("-created_at")
     if category == "views":
-        return qs.filter(action__in=["viewed_shared_profile", "asked_ai_about_shared_profile"])
+        return qs.filter(
+            action__in=[
+                "viewed_shared_profile",
+                "previewed_shared_document",
+                "asked_ai_about_shared_profile",
+            ]
+        )
     if category == "ai":
         return qs.filter(action="asked_ai_about_shared_profile")
     if category == "permissions":
@@ -653,7 +665,7 @@ def _allowed_permissions_for(membership: FamilyMembership) -> set[str]:
     }
 
 
-def list_shared_with_me(user) -> list[dict]:
+def list_shared_with_me(user, request=None) -> list[dict]:
     memberships = (
         FamilyMembership.objects.filter(
             user=user,
@@ -661,7 +673,7 @@ def list_shared_with_me(user) -> list[dict]:
             circle__is_active=True,
         )
         .exclude(circle__owner=user)
-        .select_related("circle", "circle__owner")
+        .select_related("circle", "circle__owner", "circle__owner__account")
         .prefetch_related("permission_grants")
         .order_by("circle__owner__username", "-accepted_at")
     )
@@ -676,6 +688,10 @@ def list_shared_with_me(user) -> list[dict]:
         health_status = None
         urgent_alerts = 0
         last_updated = membership.accepted_at or membership.updated_at
+        next_appointment_at = None
+        next_appointment_title = None
+        due_vaccine_count = 0
+        wearable_avg_steps = None
 
         if PermissionGrant.Permission.REPORTS in allowed_set:
             latest_report = (
@@ -710,6 +726,17 @@ def list_shared_with_me(user) -> list[dict]:
                 doctor_consultation_recommended=True,
             ).count()
 
+        if PermissionGrant.Permission.CARE_SCHEDULE in allowed_set:
+            care_sched = _collect_care_schedule(owner)
+            if care_sched["appointments"]:
+                next_appointment_at = care_sched["appointments"][0]["appointment_at"]
+                next_appointment_title = care_sched["appointments"][0]["title"]
+            due_vaccine_count = care_sched["due_or_overdue_count"]
+
+        if PermissionGrant.Permission.WEARABLES in allowed_set:
+            wear_info = _collect_wearable_summary(owner)
+            wearable_avg_steps = (wear_info.get("weekly_averages") or {}).get("avg_steps")
+
         profile = getattr(owner, "health_profile", None)
         owner_name = _display_name_for_user(owner)
         items.append(
@@ -719,6 +746,7 @@ def list_shared_with_me(user) -> list[dict]:
                 "circle_name": membership.circle.name,
                 "owner_name": owner_name,
                 "owner_email": getattr(owner, "email", ""),
+                "owner_avatar_url": _avatar_url_for_user(owner, request=request),
                 "blood_group": (
                     profile.blood_group
                     if profile and (
@@ -732,15 +760,19 @@ def list_shared_with_me(user) -> list[dict]:
                 "latest_health_score": latest_score,
                 "health_status": health_status,
                 "urgent_alert_count": urgent_alerts,
+                "next_appointment_at": next_appointment_at,
+                "next_appointment_title": next_appointment_title,
+                "due_vaccine_count": due_vaccine_count,
+                "wearable_avg_steps": wearable_avg_steps,
                 "last_updated": last_updated,
             }
         )
     return items
 
 
-def list_unified_connections(user) -> list[dict]:
+def list_unified_connections(user, request=None) -> list[dict]:
     """Merge incoming shared profiles and outgoing circle memberships into unified mutual/one-way cards."""
-    incoming_items = list_shared_with_me(user)
+    incoming_items = list_shared_with_me(user, request=request)
     incoming_by_owner_id: dict[int, dict] = {}
     incoming_memberships = (
         FamilyMembership.objects.filter(
@@ -763,7 +795,7 @@ def list_unified_connections(user) -> list[dict]:
             circle__is_active=True,
         )
         .exclude(role=FamilyMembership.Role.OWNER)
-        .select_related("circle", "user", "invitation")
+        .select_related("circle", "user", "user__account", "invitation")
         .prefetch_related("permission_grants", "audit_events")
         .order_by("-accepted_at", "-created_at")
     )
@@ -805,6 +837,13 @@ def list_unified_connections(user) -> list[dict]:
         )
         request_mutual = bool((invite_ev.metadata or {}).get("request_mutual")) if invite_ev else False
 
+        grant_rows = list(mem.permission_grants.all())
+        expiry_values = [
+            g.expires_at for g in grant_rows if g.is_allowed and g.expires_at is not None and g.expires_at > now
+        ]
+        earliest_expiry = min(expiry_values).isoformat() if expiry_values else None
+        recipient_avatar_url = _avatar_url_for_user(mem.user, request=request) if mem.user else None
+
         my_grant = {
             "id": mem.id,
             "circle_id": mem.circle_id,
@@ -822,6 +861,7 @@ def list_unified_connections(user) -> list[dict]:
             "invitation_expired": inv_expired,
             "invite_path": f"/family?invite={inv.token}" if inv_pending and not inv_expired else None,
             "last_viewed_at": last_view,
+            "earliest_expiry": earliest_expiry,
             "request_mutual": request_mutual,
             "permission_grants": [
                 {
@@ -831,7 +871,7 @@ def list_unified_connections(user) -> list[dict]:
                     "expires_at": g.expires_at,
                     "created_at": g.created_at,
                 }
-                for g in mem.permission_grants.all()
+                for g in grant_rows
             ],
         }
 
@@ -857,10 +897,15 @@ def list_unified_connections(user) -> list[dict]:
             "direction": direction,
             "other_name": (their_grant["owner_name"] if their_grant else mem.display_name),
             "other_email": (their_grant["owner_email"] if their_grant else mem.email),
+            "other_avatar_url": (their_grant["owner_avatar_url"] if their_grant else recipient_avatar_url),
             "blood_group": their_grant["blood_group"] if their_grant else "",
             "latest_health_score": their_grant["latest_health_score"] if their_grant else None,
             "health_status": their_grant["health_status"] if their_grant else None,
             "urgent_alert_count": their_grant["urgent_alert_count"] if their_grant else 0,
+            "next_appointment_at": their_grant["next_appointment_at"] if their_grant else None,
+            "next_appointment_title": their_grant["next_appointment_title"] if their_grant else None,
+            "due_vaccine_count": their_grant["due_vaccine_count"] if their_grant else 0,
+            "wearable_avg_steps": their_grant["wearable_avg_steps"] if their_grant else None,
             "last_updated": their_grant["last_updated"] if their_grant else mem.updated_at,
             "my_grant_to_them": my_grant,
             "their_grant_to_me": their_grant,
@@ -875,10 +920,15 @@ def list_unified_connections(user) -> list[dict]:
             "direction": "incoming",
             "other_name": their_grant["owner_name"],
             "other_email": their_grant["owner_email"],
+            "other_avatar_url": their_grant["owner_avatar_url"],
             "blood_group": their_grant["blood_group"],
             "latest_health_score": their_grant["latest_health_score"],
             "health_status": their_grant["health_status"],
             "urgent_alert_count": their_grant["urgent_alert_count"],
+            "next_appointment_at": their_grant["next_appointment_at"],
+            "next_appointment_title": their_grant["next_appointment_title"],
+            "due_vaccine_count": their_grant["due_vaccine_count"],
+            "wearable_avg_steps": their_grant["wearable_avg_steps"],
             "last_updated": their_grant["last_updated"],
             "my_grant_to_them": None,
             "their_grant_to_me": their_grant,
@@ -893,7 +943,7 @@ def list_unified_connections(user) -> list[dict]:
     return sorted(connections.values(), key=_sort_key)
 
 
-def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
+def build_shared_overview(membership: FamilyMembership, viewer, request=None) -> dict:
     if membership.user_id != viewer.id or membership.status != FamilyMembership.Status.ACTIVE:
         raise PermissionError("You do not have active access to this shared profile.")
     if not membership.circle.is_active:
@@ -916,6 +966,7 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
         "membership_id": membership.id,
         "circle_name": membership.circle.name,
         "owner_name": _display_name_for_user(owner),
+        "owner_avatar_url": _avatar_url_for_user(owner, request=request),
         "role": membership.role,
         "allowed_permissions": sorted(allowed),
         "viewed_at": timezone.now().isoformat(),
@@ -925,6 +976,8 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
         "medications": None,
         "symptoms": None,
         "journal": None,
+        "care_schedule": None,
+        "wearables": None,
         "weekly_progress": None,
         "doctor_summary": None,
         "emergency_profile": None,
@@ -1092,11 +1145,55 @@ def build_shared_overview(membership: FamilyMembership, viewer) -> dict:
                 "questions_for_doctor": latest_summary.questions_for_doctor,
             }
 
+    if PermissionGrant.Permission.CARE_SCHEDULE in allowed:
+        data["care_schedule"] = _collect_care_schedule(owner)
+
+    if PermissionGrant.Permission.WEARABLES in allowed:
+        data["wearables"] = _collect_wearable_summary(owner)
+
     if PermissionGrant.Permission.EMERGENCY_PROFILE in allowed:
         data["emergency_profile"] = build_emergency_profile(owner)
 
     data["care_brief"] = _build_shared_care_brief(data, allowed)
     return data
+
+
+def open_shared_document_preview(membership: FamilyMembership, viewer, document_id: int) -> MedicalDocument:
+    """Strictly permission-checked preview of an owner's original lab report or prescription."""
+    if membership.user_id != viewer.id or membership.status != FamilyMembership.Status.ACTIVE:
+        raise PermissionError("You do not have active access to this shared profile.")
+    if not membership.circle.is_active:
+        raise PermissionError("This care circle is no longer active.")
+
+    owner = membership.circle.owner
+    allowed = _allowed_permissions_for(membership)
+
+    document = MedicalDocument.objects.filter(
+        id=document_id,
+        owner=owner,
+        is_deleted=False,
+    ).first()
+    if not document:
+        raise FileNotFoundError("Document not found.")
+
+    if document.document_type == MedicalDocument.DocumentType.LAB_REPORT:
+        if PermissionGrant.Permission.REPORTS not in allowed:
+            raise PermissionError("Lab reports are not currently shared with you.")
+    elif document.document_type == MedicalDocument.DocumentType.PRESCRIPTION:
+        if PermissionGrant.Permission.MEDICATIONS not in allowed:
+            raise PermissionError("Prescriptions are not currently shared with you.")
+    else:
+        raise PermissionError("This document type cannot be previewed via Family Care sharing.")
+
+    _audit(
+        viewer,
+        membership.circle,
+        membership,
+        "previewed_shared_document",
+        f"{_display_name_for_user(viewer)} previewed '{document.title}'.",
+        metadata={"document_id": document.id, "document_type": document.document_type},
+    )
+    return document
 
 
 def build_shared_ai_context(membership: FamilyMembership, viewer) -> tuple[dict, list[str], list[str]]:
@@ -1305,6 +1402,12 @@ def _assemble_shared_ai_payload(membership: FamilyMembership, owner, allowed: se
 
     if PermissionGrant.Permission.SYMPTOMS in allowed or PermissionGrant.Permission.JOURNAL in allowed:
         active_today["weekly_progress"] = compute_weekly_progress(owner)
+
+    if PermissionGrant.Permission.CARE_SCHEDULE in allowed:
+        shared_data["care_schedule"] = _collect_care_schedule(owner)
+
+    if PermissionGrant.Permission.WEARABLES in allowed:
+        shared_data["wearables"] = _collect_wearable_summary(owner)
 
     if PermissionGrant.Permission.DOCTOR_SUMMARY in allowed:
         ds = DoctorSummary.objects.filter(owner=owner).order_by("-generated_at").first()
@@ -1567,6 +1670,9 @@ def build_doctor_summary_payload(owner) -> dict:
         ],
         "weekly_progress": weekly_progress,
         "mismatch_flags": mismatch_flags,
+        "upcoming_appointments": _collect_care_schedule(owner)["appointments"][:5],
+        "vaccination_highlights": _collect_care_schedule(owner)["vaccinations"][:6],
+        "wearable_7d_averages": _collect_wearable_summary(owner).get("weekly_averages") or {},
     }
 
 
@@ -1699,6 +1805,7 @@ def create_emergency_share(
     owner,
     expires_in_hours: int = 72,
     label: str = "Emergency profile",
+    keep_synced: bool = True,
 ) -> EmergencyProfileShare:
     expires_at = timezone.now() + timedelta(hours=expires_in_hours)
     payload = build_emergency_profile(owner)
@@ -1707,6 +1814,8 @@ def create_emergency_share(
         label=label.strip()[:180] or "Emergency profile",
         expires_at=expires_at,
         profile_payload=payload,
+        keep_synced=keep_synced,
+        last_refreshed_at=timezone.now(),
     )
     share.qr_payload = {
         "type": "medclaro_emergency_profile",
@@ -1716,6 +1825,13 @@ def create_emergency_share(
         "access_path": f"/api/v1/family-care/emergency-shares/{share.token}/public/",
     }
     share.save(update_fields=["qr_payload"])
+    return share
+
+
+def refresh_emergency_share(share: EmergencyProfileShare) -> EmergencyProfileShare:
+    share.profile_payload = build_emergency_profile(share.owner)
+    share.last_refreshed_at = timezone.now()
+    share.save(update_fields=["profile_payload", "last_refreshed_at"])
     return share
 
 
@@ -1789,10 +1905,21 @@ def build_emergency_profile(owner) -> dict:
 
 
 def access_emergency_share(share: EmergencyProfileShare) -> dict:
-    share.last_accessed_at = timezone.now()
-    share.save(update_fields=["last_accessed_at"])
-    payload = dict(share.profile_payload or {})
+    now = timezone.now()
+    update_fields = ["last_accessed_at", "access_count"]
+    if share.keep_synced:
+        payload = build_emergency_profile(share.owner)
+        share.profile_payload = payload
+        share.last_refreshed_at = now
+        update_fields.extend(["profile_payload", "last_refreshed_at"])
+    else:
+        payload = dict(share.profile_payload or {})
+    share.last_accessed_at = now
+    share.access_count = (share.access_count or 0) + 1
+    share.save(update_fields=update_fields)
+
     payload.setdefault("label", share.label)
+    payload["keep_synced"] = share.keep_synced
     payload["expires_at"] = share.expires_at.isoformat()
     payload["last_accessed_at"] = share.last_accessed_at.isoformat()
     return payload
@@ -1814,7 +1941,10 @@ def _categorize_reports(owner, include_full_details: bool = False) -> tuple[list
         freshness = compute_report_freshness(report)
         item = {
             "id": report.id,
+            "document_id": report.document_id,
             "document_title": report.document.title,
+            "original_filename": report.document.original_filename,
+            "content_type": report.document.content_type,
             "source_date": report.document.source_date.isoformat() if report.document.source_date else None,
             "health_score": report.health_score,
             "health_status": report.health_status,
@@ -1872,6 +2002,9 @@ def _categorize_medications(owner, include_full_details: bool = False) -> tuple[
 
         med_obj = {
             "id": medication.id,
+            "document_id": medication.analysis.document_id,
+            "original_filename": medication.analysis.document.original_filename,
+            "content_type": medication.analysis.document.content_type,
             "brand_name": medication.brand_name,
             "active_ingredient": medication.active_ingredient,
             "strength": medication.strength,
@@ -1984,6 +2117,25 @@ def _build_shared_care_brief(data: dict, allowed: set[str]) -> dict:
             names = ", ".join(i["metric"] for i in wp["improved"][:2])
             highlights.append(f"Improved this week: {names}.")
 
+    if data.get("care_schedule"):
+        cs = data["care_schedule"]
+        if cs.get("overdue_count", 0) > 0:
+            needs_attention = True
+            highlights.append(f"{cs['overdue_count']} overdue vaccine(s) to schedule.")
+        if cs.get("appointments"):
+            next_visit = cs["appointments"][0]
+            highlights.append(f"Next visit: {next_visit['title']}.")
+
+    if data.get("wearables"):
+        avgs = (data["wearables"].get("weekly_averages") or {})
+        parts = []
+        if avgs.get("avg_steps") is not None:
+            parts.append(f"{avgs['avg_steps']:,} avg steps")
+        if avgs.get("avg_sleep_hours") is not None:
+            parts.append(f"{avgs['avg_sleep_hours']}h avg sleep")
+        if parts:
+            highlights.append(f"7-day activity: {', '.join(parts)}.")
+
     if not highlights:
         if PermissionGrant.Permission.EMERGENCY_PROFILE in allowed and len(allowed) == 1:
             return {
@@ -2065,3 +2217,116 @@ def _risk_factors(owner, profile) -> list[str]:
     ).exists():
         factors.append("Ongoing symptom log recommended doctor consultation.")
     return factors
+
+
+def _avatar_url_for_user(user, request=None) -> str | None:
+    if not user:
+        return None
+    account = getattr(user, "account", None)
+    if not account or not getattr(account, "has_avatar", False):
+        return None
+    path = f"/api/v1/accounts/avatars/{account.avatar_id}/"
+    return request.build_absolute_uri(path) if request else path
+
+
+def _collect_care_schedule(owner) -> dict:
+    try:
+        from future_modules.models import Appointment, VaccinationRecord
+
+        today = timezone.localdate()
+        now = timezone.now()
+        upcoming_appts = list(
+            Appointment.objects.filter(
+                owner=owner,
+                status=Appointment.Status.UPCOMING,
+                appointment_at__gte=now - timedelta(hours=1),
+                appointment_at__lte=now + timedelta(days=60),
+            ).order_by("appointment_at")[:6]
+        )
+        vaccines = list(
+            VaccinationRecord.objects.filter(owner=owner)
+            .exclude(status=VaccinationRecord.Status.SKIPPED)
+            .order_by("next_due_on", "-administered_on")[:10]
+        )
+        due_or_overdue = 0
+        overdue_count = 0
+        vaccine_rows = []
+        for v in vaccines:
+            is_overdue = bool(
+                v.status != VaccinationRecord.Status.COMPLETED
+                and v.next_due_on
+                and v.next_due_on < today
+            )
+            is_due_soon = bool(
+                v.status != VaccinationRecord.Status.COMPLETED
+                and v.next_due_on
+                and today <= v.next_due_on <= today + timedelta(days=30)
+            )
+            if is_overdue:
+                overdue_count += 1
+                due_or_overdue += 1
+            elif is_due_soon:
+                due_or_overdue += 1
+            vaccine_rows.append(
+                {
+                    "id": v.id,
+                    "vaccine_name": v.vaccine_name,
+                    "dose_label": v.dose_label,
+                    "status": "overdue" if is_overdue else v.status,
+                    "administered_on": v.administered_on.isoformat() if v.administered_on else None,
+                    "next_due_on": v.next_due_on.isoformat() if v.next_due_on else None,
+                    "provider": v.provider,
+                    "is_overdue": is_overdue,
+                    "is_due_soon": is_due_soon,
+                }
+            )
+        return {
+            "appointments": [
+                {
+                    "id": a.id,
+                    "title": a.title,
+                    "doctor_name": a.doctor_name,
+                    "specialty": a.specialty,
+                    "clinic": a.clinic,
+                    "appointment_at": a.appointment_at.isoformat(),
+                }
+                for a in upcoming_appts
+            ],
+            "vaccinations": vaccine_rows,
+            "overdue_count": overdue_count,
+            "due_or_overdue_count": due_or_overdue,
+        }
+    except Exception:
+        return {
+            "appointments": [],
+            "vaccinations": [],
+            "overdue_count": 0,
+            "due_or_overdue_count": 0,
+        }
+
+
+def _collect_wearable_summary(owner) -> dict:
+    try:
+        from future_modules.models import WearableDailySummary
+        from future_modules.services import build_wearable_metric_plan
+
+        plan = build_wearable_metric_plan(owner)
+        recent = list(
+            WearableDailySummary.objects.filter(owner=owner).order_by("-recorded_on")[:7]
+        )
+        return {
+            "weekly_averages": plan.get("weekly_averages") or {},
+            "recent_days": [
+                {
+                    "recorded_on": row.recorded_on.isoformat(),
+                    "steps": row.steps,
+                    "sleep_hours": str(row.sleep_hours) if row.sleep_hours is not None else None,
+                    "resting_heart_rate": row.resting_heart_rate,
+                    "spo2_percent": str(row.spo2_percent) if row.spo2_percent is not None else None,
+                    "active_minutes": row.active_minutes,
+                }
+                for row in recent
+            ],
+        }
+    except Exception:
+        return {"weekly_averages": {}, "recent_days": []}

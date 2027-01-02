@@ -1,3 +1,4 @@
+from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -19,6 +20,7 @@ from .serializers import (
     DoctorSummarySerializer,
     EmergencyProfileShareSerializer,
     EmergencyShareCreateSerializer,
+    EmergencyShareUpdateSerializer,
     FamilyAccessAuditSerializer,
     FamilyCircleSerializer,
     FamilyInvitationSerializer,
@@ -48,7 +50,9 @@ from .services import (
     leave_shared_circle,
     list_shared_with_me,
     list_unified_connections,
+    open_shared_document_preview,
     preview_invitation,
+    refresh_emergency_share,
     resend_invitation,
     revoke_membership,
     set_member_permission,
@@ -135,7 +139,7 @@ class SharedWithMeListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response(list_shared_with_me(request.user))
+        return Response(list_shared_with_me(request.user, request=request))
 
 
 class SharedWithMeOverviewView(APIView):
@@ -149,17 +153,41 @@ class SharedWithMeOverviewView(APIView):
             id=membership_id,
         )
         try:
-            data = build_shared_overview(membership, request.user)
+            data = build_shared_overview(membership, request.user, request=request)
         except PermissionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         return Response(data)
+
+
+class SharedWithMeDocumentPreviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, membership_id: int, document_id: int):
+        membership = get_object_or_404(
+            FamilyMembership.objects.select_related("circle", "circle__owner").prefetch_related(
+                "permission_grants"
+            ),
+            id=membership_id,
+        )
+        try:
+            document = open_shared_document_preview(membership, request.user, document_id)
+        except PermissionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except FileNotFoundError:
+            return Response({"detail": "Document not found."}, status=status.HTTP_404_NOT_FOUND)
+        return FileResponse(
+            document.file.open("rb"),
+            content_type=document.content_type or "application/octet-stream",
+            as_attachment=False,
+            filename=document.original_filename,
+        )
 
 
 class ConnectionsListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response(list_unified_connections(request.user))
+        return Response(list_unified_connections(request.user, request=request))
 
 
 class SharedWithMeShareBackView(APIView):
@@ -348,6 +376,8 @@ class EmergencyProfileShareViewSet(ModelViewSet):
     def get_serializer_class(self):
         if self.action == "create":
             return EmergencyShareCreateSerializer
+        if self.action in {"partial_update", "update"}:
+            return EmergencyShareUpdateSerializer
         return EmergencyProfileShareSerializer
 
     @action(detail=False, methods=["get"])
@@ -361,8 +391,32 @@ class EmergencyProfileShareViewSet(ModelViewSet):
             owner=request.user,
             expires_in_hours=serializer.validated_data["expires_in_hours"],
             label=serializer.validated_data.get("label") or "Emergency profile",
+            keep_synced=serializer.validated_data.get("keep_synced", True),
         )
         return Response(EmergencyProfileShareSerializer(share).data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request, *args, **kwargs):
+        share = self.get_object()
+        serializer = EmergencyShareUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        fields: list[str] = []
+        if "label" in serializer.validated_data:
+            new_label = (serializer.validated_data["label"] or "").strip()[:180]
+            if new_label:
+                share.label = new_label
+                fields.append("label")
+        if "keep_synced" in serializer.validated_data:
+            share.keep_synced = bool(serializer.validated_data["keep_synced"])
+            fields.append("keep_synced")
+        if fields:
+            share.save(update_fields=fields)
+        return Response(EmergencyProfileShareSerializer(share).data)
+
+    @action(detail=True, methods=["post"])
+    def refresh(self, request, token=None):
+        share = self.get_object()
+        refreshed = refresh_emergency_share(share)
+        return Response(EmergencyProfileShareSerializer(refreshed).data)
 
     @action(detail=True, methods=["post"])
     def revoke(self, request, token=None):

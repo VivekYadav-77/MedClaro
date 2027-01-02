@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { Building2, CheckCircle2, EyeOff, Loader2, Pill, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { Modal } from "@/components/design-system";
+import { ToastNotice } from "@/components/toast-provider";
 import {
   adminApi,
   type AdminFutureScope,
@@ -137,18 +138,11 @@ export default function AdminFutureScopePage() {
         </button>
       </div>
 
-      {banner ? (
-        <div
-          className={cn(
-            "rounded-2xl border px-4 py-3 text-sm",
-            banner.tone === "error"
-              ? "border-rose-200 bg-rose-50 text-rose-900"
-              : "border-emerald-200 bg-emerald-50 text-emerald-900"
-          )}
-        >
-          {banner.text}
-        </div>
-      ) : null}
+      <ToastNotice
+        tone={banner?.tone === "error" ? "error" : "success"}
+        message={banner?.text}
+        onDismiss={() => setBanner(null)}
+      />
 
       {/* Primary Future-Scope Sections: Hospitals & Pharmacy */}
       <div className="grid gap-5 md:grid-cols-2">

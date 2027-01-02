@@ -89,6 +89,8 @@ class PermissionGrant(models.Model):
         MEDICATIONS = "medications", "Medications"
         SYMPTOMS = "symptoms", "Symptoms"
         JOURNAL = "journal", "Journal"
+        CARE_SCHEDULE = "care_schedule", "Appointments & Vaccines"
+        WEARABLES = "wearables", "Activity & Wearables"
         DOCTOR_SUMMARY = "doctor_summary", "Doctor Summary"
         EMERGENCY_PROFILE = "emergency_profile", "Emergency Profile"
 
@@ -226,6 +228,9 @@ class EmergencyProfileShare(models.Model):
     token = models.CharField(max_length=80, unique=True, default=secrets.token_urlsafe)
     qr_payload = models.JSONField(default=dict, blank=True)
     profile_payload = models.JSONField(default=dict)
+    keep_synced = models.BooleanField(default=True)
+    access_count = models.PositiveIntegerField(default=0)
+    last_refreshed_at = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     expires_at = models.DateTimeField()
     last_accessed_at = models.DateTimeField(null=True, blank=True)

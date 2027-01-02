@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { LoadingState, UnauthorizedState } from "@/components/app-states";
 import { Modal } from "@/components/design-system";
+import { ToastNotice } from "@/components/toast-provider";
 import { UserAvatar } from "@/components/user-avatar";
 import { ApiError, accountsApi } from "@/lib/api";
 import { compressFileForUpload, formatFileSize } from "@/lib/file-compression";
@@ -592,32 +593,12 @@ export default function AccountPage() {
         </Link>
       </div>
 
-      {/* Feedback Banner */}
-      {banner ? (
-        <div
-          role={banner.tone === "error" ? "alert" : "status"}
-          className={cn(
-            "mt-5 flex items-center gap-2.5 rounded-2xl border px-4 py-3 text-sm",
-            banner.tone === "error"
-              ? "border-rose-200 bg-rose-50 text-rose-900"
-              : "border-emerald-200 bg-emerald-50 text-emerald-900"
-          )}
-        >
-          {banner.tone === "error" ? (
-            <AlertCircle className="h-4 w-4 shrink-0 text-claro-rose" aria-hidden />
-          ) : (
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-          )}
-          <span className="flex-1">{banner.text}</span>
-          <button
-            type="button"
-            onClick={() => setBanner(null)}
-            className="text-xs font-semibold opacity-70 hover:opacity-100"
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
+      {/* Floating Feedback Notification */}
+      <ToastNotice
+        tone={banner?.tone === "error" ? "error" : "success"}
+        message={banner?.text}
+        onDismiss={() => setBanner(null)}
+      />
 
       {/* Hero Identity & Avatar Card */}
       <section

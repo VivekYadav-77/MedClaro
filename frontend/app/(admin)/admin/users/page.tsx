@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Loader2, Search, Shield, UserCheck, UserX } from "lucide-react";
 import { ConfirmDialog } from "@/components/design-system";
+import { ToastNotice } from "@/components/toast-provider";
 import { adminApi, type AdminUserRow } from "@/lib/admin-api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
@@ -67,18 +68,11 @@ export default function AdminUsersPage() {
         </p>
       </div>
 
-      {feedback ? (
-        <div
-          className={cn(
-            "rounded-2xl border px-4 py-3 text-sm",
-            feedback.tone === "error"
-              ? "border-rose-200 bg-rose-50 text-rose-900"
-              : "border-emerald-200 bg-emerald-50 text-emerald-900"
-          )}
-        >
-          {feedback.text}
-        </div>
-      ) : null}
+      <ToastNotice
+        tone={feedback?.tone === "error" ? "error" : "success"}
+        message={feedback?.text}
+        onDismiss={() => setFeedback(null)}
+      />
 
       <div className="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:flex-row">
         <div className="relative flex-1">

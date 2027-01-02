@@ -31,6 +31,7 @@ import {
   type UploadedVaultDoc
 } from "@/components/analysis-helpers";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
+import { ToastNotice } from "@/components/toast-provider";
 import { ApiError, apiGet, apiJson, documentsApi } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
@@ -427,11 +428,7 @@ export default function ReportsPage() {
           </div>
         </div>
 
-        {errorMsg ? (
-          <div className="mt-5 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
-            {errorMsg}
-          </div>
-        ) : null}
+        <ToastNotice tone="error" message={errorMsg} onDismiss={() => setErrorMsg("")} />
 
         {/* Search (only shown when user has multiple reports) */}
         {labReports.length > 2 ? (
@@ -669,17 +666,8 @@ export default function ReportsPage() {
         </div>
       </div>
 
-      {errorMsg ? (
-        <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
-          {errorMsg}
-        </div>
-      ) : null}
-      {successMsg ? (
-        <div className="mt-4 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-          {successMsg}
-        </div>
-      ) : null}
+      <ToastNotice tone="error" message={errorMsg} onDismiss={() => setErrorMsg("")} />
+      <ToastNotice tone="success" message={successMsg} onDismiss={() => setSuccessMsg("")} />
 
       {/* Analyzing State */}
       {isAnalyzingThis ? (

@@ -30,7 +30,8 @@ import {
 } from "@/components/analysis-helpers";
 import { ConfirmDialog, Modal } from "@/components/design-system";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
-import { API_URL, apiJson, documentsApi } from "@/lib/api";
+import { ToastNotice } from "@/components/toast-provider";
+import { API_URL, ApiError, apiJson, documentsApi } from "@/lib/api";
 import {
   type CompressionMode,
   type CompressionResult,
@@ -119,6 +120,7 @@ export default function DocumentsPage() {
   const [editType, setEditType] = useState("lab_report");
   const [editSourceDate, setEditSourceDate] = useState("");
   const [editDescription, setEditDescription] = useState("");
+  const [editError, setEditError] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
   const [loading, setLoading] = useState(true);
@@ -236,36 +238,52 @@ export default function DocumentsPage() {
     setEditType(doc.document_type);
     setEditSourceDate(doc.source_date ?? "");
     setEditDescription(doc.description ?? "");
+    setEditError("");
     setErrorMsg("");
+  }
+
+  function extractDocApiError(err: unknown, fallback: string): string {
+    if (err instanceof ApiError && err.details && typeof err.details === "object") {
+      const details = err.details as Record<string, unknown>;
+      if (typeof details.detail === "string" && details.detail.trim()) return details.detail;
+      for (const value of Object.values(details)) {
+        const first = Array.isArray(value) ? value[0] : value;
+        if (typeof first === "string" && first.trim()) return first;
+      }
+    }
+    return fallback;
   }
 
   async function submitEdit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!editTarget) return;
     if (!editTitle.trim()) {
-      setErrorMsg("Document title cannot be empty.");
+      setEditError("Document title cannot be empty.");
       return;
     }
 
     setSavingEdit(true);
+    setEditError("");
     setErrorMsg("");
     setSuccessMsg("");
     try {
       const updated = await apiJson<DocumentRow>(`/documents/${editTarget.id}/`, {
         method: "PATCH",
         token,
-        body: JSON.stringify({
+        body: {
           title: editTitle.trim(),
           document_type: editType,
           source_date: editSourceDate || null,
           description: editDescription.trim()
-        })
+        }
       });
       setDocuments((curr) => curr.map((d) => (d.id === updated.id ? updated : d)));
       setEditTarget(null);
       setSuccessMsg(`Updated "${updated.title}".`);
-    } catch {
-      setErrorMsg("Could not save changes to this document. Please try again.");
+    } catch (err) {
+      const msg = extractDocApiError(err, "Could not save changes to this document. Please try again.");
+      setEditError(msg);
+      setErrorMsg(msg);
     } finally {
       setSavingEdit(false);
     }
@@ -443,26 +461,9 @@ export default function DocumentsPage() {
         </button>
       </div>
 
-      {/* Feedback messages */}
-      {errorMsg ? (
-        <div className="mt-5 flex items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
-          <span>{errorMsg}</span>
-          <button type="button" onClick={() => setErrorMsg("")} aria-label="Dismiss error">
-            <X className="h-4 w-4" aria-hidden />
-          </button>
-        </div>
-      ) : null}
-      {successMsg ? (
-        <div className="mt-5 flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-            {successMsg}
-          </span>
-          <button type="button" onClick={() => setSuccessMsg("")} aria-label="Dismiss message">
-            <X className="h-4 w-4" aria-hidden />
-          </button>
-        </div>
-      ) : null}
+      {/* Floating Feedback Notifications */}
+      <ToastNotice tone="error" message={errorMsg} onDismiss={() => setErrorMsg("")} />
+      <ToastNotice tone="success" message={successMsg} onDismiss={() => setSuccessMsg("")} />
 
       {/* Compact Search + Type Pills + View Toggle */}
       {documents.length > 0 ? (
@@ -888,10 +889,21 @@ export default function DocumentsPage() {
       <Modal
         title="Edit document details"
         open={Boolean(editTarget)}
-        onClose={() => setEditTarget(null)}
+        onClose={() => {
+          setEditError("");
+          setEditTarget(null);
+        }}
         size="lg"
       >
         <form className="space-y-4" onSubmit={submitEdit}>
+          {editError ? (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
+            >
+              {editError}
+            </div>
+          ) : null}
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="block text-xs font-semibold text-slate-600">
               Title

@@ -12,6 +12,7 @@ from .views import (
     InvitationPreviewView,
     PendingInvitationsView,
     SharedWithMeAskView,
+    SharedWithMeDocumentPreviewView,
     SharedWithMeLeaveView,
     SharedWithMeListView,
     SharedWithMeOverviewView,
@@ -35,6 +36,11 @@ urlpatterns = [
         "shared-with-me/<int:membership_id>/overview/",
         SharedWithMeOverviewView.as_view(),
         name="family-shared-with-me-overview",
+    ),
+    path(
+        "shared-with-me/<int:membership_id>/documents/<int:document_id>/preview/",
+        SharedWithMeDocumentPreviewView.as_view(),
+        name="family-shared-with-me-document-preview",
     ),
     path(
         "shared-with-me/<int:membership_id>/share-back/",

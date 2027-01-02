@@ -1,7 +1,7 @@
 "use client";
 
-import type { ReactNode } from "react";
-import { AlertCircle, CheckCircle2 } from "lucide-react";
+import { useEffect, type ReactNode } from "react";
+import { useToast } from "@/components/toast-provider";
 import { ApiError } from "@/lib/api";
 import { cn } from "@/lib/ui";
 
@@ -34,28 +34,19 @@ export function CareBanner({
   banner: { tone: "success" | "error"; text: string } | null;
   onDismiss: () => void;
 }) {
-  if (!banner) return null;
-  return (
-    <div
-      role={banner.tone === "error" ? "alert" : "status"}
-      className={cn(
-        "flex items-center gap-2.5 rounded-2xl border px-4 py-3 text-sm",
-        banner.tone === "error"
-          ? "border-rose-200 bg-rose-50 text-rose-900"
-          : "border-emerald-200 bg-emerald-50 text-emerald-900"
-      )}
-    >
-      {banner.tone === "error" ? (
-        <AlertCircle className="h-4 w-4 shrink-0 text-claro-rose" aria-hidden />
-      ) : (
-        <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-      )}
-      <span className="flex-1">{banner.text}</span>
-      <button type="button" onClick={onDismiss} className="text-xs font-semibold opacity-70 hover:opacity-100">
-        Dismiss
-      </button>
-    </div>
-  );
+  const toast = useToast();
+
+  useEffect(() => {
+    if (!banner?.text) return;
+    if (banner.tone === "error") {
+      toast.error(banner.text);
+    } else {
+      toast.success(banner.text);
+    }
+    onDismiss();
+  }, [banner, onDismiss, toast]);
+
+  return null;
 }
 
 export function CareCard({ children, className }: { children: ReactNode; className?: string }) {

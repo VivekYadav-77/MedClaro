@@ -362,6 +362,7 @@ export function DocumentPreviewDrawer({
   filename,
   contentType,
   token,
+  previewUrlOverride,
   onClose
 }: {
   open: boolean;
@@ -370,6 +371,7 @@ export function DocumentPreviewDrawer({
   filename?: string;
   contentType?: string;
   token: string | null;
+  previewUrlOverride?: string | null;
   onClose: () => void;
 }) {
   return (
@@ -380,6 +382,7 @@ export function DocumentPreviewDrawer({
       filename={filename}
       contentType={contentType}
       token={token ?? ""}
+      previewUrlOverride={previewUrlOverride}
       onClose={onClose}
     />
   );

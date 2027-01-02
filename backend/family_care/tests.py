@@ -703,3 +703,207 @@ class FamilyCareApiTests(APITestCase):
             format="json",
         )
         self.assertEqual(blocked.status_code, 403)
+
+    def test_emergency_share_live_sync_and_snapshot_refresh(self):
+        # Default live-synced card reflects newly added allergy immediately
+        create_live = self.client.post(
+            "/api/v1/family-care/emergency-shares/",
+            {"expires_in_hours": 24, "label": "Live card"},
+            format="json",
+        )
+        self.assertEqual(create_live.status_code, 201)
+        self.assertTrue(create_live.data["keep_synced"])
+        live_token = create_live.data["token"]
+
+        profile = self.user.health_profile
+        Allergy.objects.create(profile=profile, name="Sulfa", severity="high")
+
+        pub_live = self.client.get(f"/api/v1/family-care/emergency-shares/{live_token}/public/")
+        self.assertEqual(pub_live.status_code, 200)
+        self.assertIn("Sulfa", [a["name"] for a in pub_live.data["allergies"]])
+        share_obj = EmergencyProfileShare.objects.get(token=live_token)
+        self.assertEqual(share_obj.access_count, 1)
+
+        # Lock as snapshot via PATCH, then add another allergy — snapshot stays frozen until refresh
+        patch_res = self.client.patch(
+            f"/api/v1/family-care/emergency-shares/{live_token}/",
+            {"keep_synced": False},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertFalse(patch_res.data["keep_synced"])
+
+        Allergy.objects.create(profile=profile, name="Latex", severity="moderate")
+        pub_frozen = self.client.get(f"/api/v1/family-care/emergency-shares/{live_token}/public/")
+        self.assertNotIn("Latex", [a["name"] for a in pub_frozen.data["allergies"]])
+
+        # Explicit refresh updates snapshot
+        ref_res = self.client.post(
+            f"/api/v1/family-care/emergency-shares/{live_token}/refresh/",
+            {},
+            format="json",
+        )
+        self.assertEqual(ref_res.status_code, 200)
+        pub_refreshed = self.client.get(f"/api/v1/family-care/emergency-shares/{live_token}/public/")
+        self.assertIn("Latex", [a["name"] for a in pub_refreshed.data["allergies"]])
+
+    def test_care_schedule_and_wearables_permissions_gate_overview(self):
+        from future_modules.models import Appointment, VaccinationRecord, WearableDailySummary
+
+        Appointment.objects.create(
+            owner=self.user,
+            title="Annual Cardiology Check",
+            doctor_name="Dr. Meera",
+            appointment_at=timezone.now() + timedelta(days=5),
+        )
+        VaccinationRecord.objects.create(
+            owner=self.user,
+            vaccine_name="Flu Shot",
+            next_due_on=date.today() + timedelta(days=10),
+        )
+        WearableDailySummary.objects.create(
+            owner=self.user,
+            recorded_on=date.today(),
+            steps=8200,
+            sleep_hours="7.4",
+            resting_heart_rate=64,
+        )
+
+        circle = FamilyCircle.objects.create(owner=self.user, name="Care Circle")
+        relative, rel_client = self._create_second_user_client("care-rel", "carerel@example.com")
+        inv = self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/invite/",
+            {
+                "display_name": "Care Relative",
+                "email": relative.email,
+                "role": FamilyMembership.Role.CAREGIVER,
+                "permissions": [PermissionGrant.Permission.PROFILE],
+            },
+            format="json",
+        )
+        acc = rel_client.post(f"/api/v1/family-care/invitations/{inv.data['token']}/accept/")
+        mem_id = acc.data["membership_id"]
+
+        # Without care_schedule / wearables grants -> hidden
+        ov_hidden = rel_client.get(f"/api/v1/family-care/shared-with-me/{mem_id}/overview/")
+        self.assertEqual(ov_hidden.status_code, 200)
+        self.assertIsNone(ov_hidden.data["care_schedule"])
+        self.assertIsNone(ov_hidden.data["wearables"])
+
+        # Enable care_schedule & wearables
+        self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/members/{mem_id}/permissions/",
+            {"permission": PermissionGrant.Permission.CARE_SCHEDULE, "is_allowed": True},
+            format="json",
+        )
+        self.client.post(
+            f"/api/v1/family-care/circles/{circle.id}/members/{mem_id}/permissions/",
+            {"permission": PermissionGrant.Permission.WEARABLES, "is_allowed": True},
+            format="json",
+        )
+        ov_visible = rel_client.get(f"/api/v1/family-care/shared-with-me/{mem_id}/overview/")
+        self.assertEqual(ov_visible.status_code, 200)
+        self.assertEqual(ov_visible.data["care_schedule"]["appointments"][0]["title"], "Annual Cardiology Check")
+        self.assertEqual(ov_visible.data["care_schedule"]["due_or_overdue_count"], 1)
+        self.assertEqual(ov_visible.data["wearables"]["weekly_averages"]["avg_steps"], 8200)
+
+    def test_shared_document_preview_enforces_owner_and_permission_boundaries(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+
+        with override_settings(MEDIA_ROOT="test_media"):
+            lab_doc = MedicalDocument.objects.create(
+                owner=self.user,
+                title="Shareable Lab PDF",
+                document_type=MedicalDocument.DocumentType.LAB_REPORT,
+                file=SimpleUploadedFile("lab.pdf", b"%PDF-1.4 shared lab", content_type="application/pdf"),
+                original_filename="lab.pdf",
+                content_type="application/pdf",
+                size_bytes=19,
+            )
+            ins_doc = MedicalDocument.objects.create(
+                owner=self.user,
+                title="Private Policy PDF",
+                document_type=MedicalDocument.DocumentType.INSURANCE,
+                file=SimpleUploadedFile("policy.pdf", b"%PDF-1.4 private", content_type="application/pdf"),
+                original_filename="policy.pdf",
+                content_type="application/pdf",
+                size_bytes=16,
+            )
+
+            circle = FamilyCircle.objects.create(owner=self.user, name="Doc Share Circle")
+            relative, rel_client = self._create_second_user_client("doc-rel", "docrel@example.com")
+            inv = self.client.post(
+                f"/api/v1/family-care/circles/{circle.id}/invite/",
+                {
+                    "display_name": "Doc Relative",
+                    "email": relative.email,
+                    "role": FamilyMembership.Role.CAREGIVER,
+                    "permissions": [PermissionGrant.Permission.REPORTS],
+                },
+                format="json",
+            )
+            acc = rel_client.post(f"/api/v1/family-care/invitations/{inv.data['token']}/accept/")
+            mem_id = acc.data["membership_id"]
+
+            # Authorized lab preview -> 200 + audit
+            ok = rel_client.get(
+                f"/api/v1/family-care/shared-with-me/{mem_id}/documents/{lab_doc.id}/preview/"
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(
+                FamilyAccessAudit.objects.filter(circle=circle, action="previewed_shared_document").exists()
+            )
+            ok.close()
+
+            # Private insurance document blocked -> 403
+            blocked_ins = rel_client.get(
+                f"/api/v1/family-care/shared-with-me/{mem_id}/documents/{ins_doc.id}/preview/"
+            )
+            self.assertEqual(blocked_ins.status_code, 403)
+
+            # Revoke reports permission -> 403
+            self.client.post(
+                f"/api/v1/family-care/circles/{circle.id}/members/{mem_id}/permissions/",
+                {"permission": PermissionGrant.Permission.REPORTS, "is_allowed": False},
+                format="json",
+            )
+            blocked_lab = rel_client.get(
+                f"/api/v1/family-care/shared-with-me/{mem_id}/documents/{lab_doc.id}/preview/"
+            )
+            self.assertEqual(blocked_lab.status_code, 403)
+
+            # Stranger blocked -> 403
+            _, stranger_client = self._create_second_user_client("doc-stranger", "docstr@example.com")
+            stranger = stranger_client.get(
+                f"/api/v1/family-care/shared-with-me/{mem_id}/documents/{lab_doc.id}/preview/"
+            )
+            self.assertEqual(stranger.status_code, 403)
+
+    def test_doctor_summary_includes_care_center_enrichment(self):
+        from future_modules.models import Appointment, VaccinationRecord, WearableDailySummary
+
+        Appointment.objects.create(
+            owner=self.user,
+            title="Lipid Follow-Up",
+            doctor_name="Dr. Sen",
+            appointment_at=timezone.now() + timedelta(days=7),
+        )
+        VaccinationRecord.objects.create(
+            owner=self.user,
+            vaccine_name="Tdap Booster",
+            next_due_on=date.today() + timedelta(days=14),
+        )
+        WearableDailySummary.objects.create(
+            owner=self.user,
+            recorded_on=date.today(),
+            steps=7500,
+            sleep_hours="7.0",
+        )
+
+        res = self.client.post("/api/v1/family-care/doctor-summaries/", {}, format="json")
+        self.assertEqual(res.status_code, 201)
+        payload = res.data["summary_payload"]
+        self.assertEqual(payload["upcoming_appointments"][0]["title"], "Lipid Follow-Up")
+        self.assertEqual(payload["vaccination_highlights"][0]["vaccine_name"], "Tdap Booster")
+        self.assertEqual(payload["wearable_7d_averages"]["avg_steps"], 7500)

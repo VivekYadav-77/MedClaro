@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { CopyQuestionsButton, formatLocalDate } from "@/components/analysis-helpers";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
+import { ToastNotice } from "@/components/toast-provider";
 import { apiGet, apiJson } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
@@ -338,11 +339,7 @@ export default function TrendsPage() {
         </button>
       </div>
 
-      {errorMsg ? (
-        <div className="mt-5 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
-          {errorMsg}
-        </div>
-      ) : null}
+      <ToastNotice tone="error" message={errorMsg} onDismiss={() => setErrorMsg("")} />
 
       {/* Empty State */}
       {reports.length === 0 && events.length === 0 ? (

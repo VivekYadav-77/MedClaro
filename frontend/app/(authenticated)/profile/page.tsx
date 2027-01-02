@@ -19,6 +19,7 @@ import {
   Users
 } from "lucide-react";
 import { LoadingState, UnauthorizedState } from "@/components/app-states";
+import { ToastNotice } from "@/components/toast-provider";
 import { ApiError, profilesApi } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
@@ -300,24 +301,12 @@ export default function ProfilePage() {
         </div>
       </div>
 
-      {/* Calm Status Feedback */}
-      {message ? (
-        <div
-          className={cn(
-            "mt-5 flex items-center gap-2 rounded-2xl border px-4 py-3 text-sm",
-            status === "error"
-              ? "border-rose-200 bg-rose-50 text-rose-900"
-              : "border-emerald-200 bg-emerald-50 text-emerald-900"
-          )}
-        >
-          {status === "error" ? (
-            <AlertCircle className="h-4 w-4 shrink-0 text-claro-rose" aria-hidden />
-          ) : (
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-          )}
-          <span>{message}</span>
-        </div>
-      ) : null}
+      {/* Floating Status Feedback */}
+      <ToastNotice
+        tone={status === "error" ? "error" : "success"}
+        message={message}
+        onDismiss={() => setMessage("")}
+      />
 
       {/* Hero Snapshot Card */}
       <section className="mt-6 rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm">

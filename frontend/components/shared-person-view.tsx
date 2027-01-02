@@ -7,11 +7,13 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   BookOpen,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   Droplets,
+  Eye,
   FileHeart,
   HeartPulse,
   Loader2,
@@ -26,17 +28,21 @@ import {
   ShieldAlert,
   Sparkles,
   Stethoscope,
+  Syringe,
   TrendingUp,
   Utensils,
+  Watch,
   X
 } from "lucide-react";
 import {
   CopyQuestionsButton,
+  DocumentPreviewDrawer,
   ReadAloudButton,
   formatLocalDate
 } from "@/components/analysis-helpers";
 import { LoadingState } from "@/components/app-states";
-import { apiGet, apiJson } from "@/lib/api";
+import { UserAvatar } from "@/components/user-avatar";
+import { API_URL, apiGet, apiJson } from "@/lib/api";
 import { cn } from "@/lib/ui";
 
 export type SharedPermissionKey =
@@ -46,6 +52,8 @@ export type SharedPermissionKey =
   | "medications"
   | "symptoms"
   | "journal"
+  | "care_schedule"
+  | "wearables"
   | "doctor_summary"
   | "emergency_profile";
 
@@ -95,6 +103,7 @@ export type SharedOverview = {
   membership_id: number;
   circle_name: string;
   owner_name: string;
+  owner_avatar_url?: string | null;
   role: string;
   allowed_permissions: SharedPermissionKey[];
   viewed_at: string;
@@ -127,7 +136,10 @@ export type SharedOverview = {
   reports: {
     active: Array<{
       id: number;
+      document_id?: number;
       document_title: string;
+      original_filename?: string;
+      content_type?: string;
       source_date: string | null;
       health_score: number | null;
       health_status: string;
@@ -161,6 +173,9 @@ export type SharedOverview = {
   medications: {
     active: Array<{
       id: number;
+      document_id?: number;
+      original_filename?: string;
+      content_type?: string;
       brand_name: string;
       active_ingredient: string;
       strength: string;
@@ -238,6 +253,45 @@ export type SharedOverview = {
     };
     questions_for_doctor: string[];
   } | null;
+  care_schedule?: {
+    appointments: Array<{
+      id: number;
+      title: string;
+      doctor_name: string;
+      specialty: string;
+      clinic: string;
+      appointment_at: string;
+    }>;
+    vaccinations: Array<{
+      id: number;
+      vaccine_name: string;
+      dose_label: string;
+      status: string;
+      administered_on: string | null;
+      next_due_on: string | null;
+      provider: string;
+      is_overdue: boolean;
+      is_due_soon: boolean;
+    }>;
+    overdue_count: number;
+    due_or_overdue_count: number;
+  } | null;
+  wearables?: {
+    weekly_averages: {
+      avg_steps?: number | null;
+      avg_sleep_hours?: number | null;
+      avg_resting_heart_rate?: number | null;
+      avg_spo2_percent?: number | null;
+    };
+    recent_days: Array<{
+      recorded_on: string;
+      steps: number | null;
+      sleep_hours: string | null;
+      resting_heart_rate: number | null;
+      spo2_percent: string | null;
+      active_minutes: number | null;
+    }>;
+  } | null;
   emergency_profile: EmergencyProfile | null;
 };
 
@@ -257,6 +311,8 @@ const ALL_PERM_LABELS: Record<SharedPermissionKey, string> = {
   medications: "Medicines",
   symptoms: "Symptoms",
   journal: "Journal",
+  care_schedule: "Visits & vaccines",
+  wearables: "Activity & sleep",
   doctor_summary: "Doctor summary",
   emergency_profile: "Emergency"
 };
@@ -349,6 +405,12 @@ export function SharedPersonView({
 
   // Stacked accordion state inside "All Records"
   const [openSection, setOpenSection] = useState<string>("reports");
+  const [previewDoc, setPreviewDoc] = useState<{
+    id: number;
+    title: string;
+    filename?: string;
+    contentType?: string;
+  } | null>(null);
 
   // Always-visible AI bar state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -513,9 +575,16 @@ export function SharedPersonView({
           >
             <ArrowLeft className="h-4 w-4" aria-hidden />
           </button>
-          <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-emerald-50 text-sm font-bold text-emerald-700">
-            {initials(overview.owner_name)}
-          </div>
+          <UserAvatar
+            srcOverride={overview.owner_avatar_url}
+            user={{
+              id: 0,
+              username: overview.owner_name,
+              email: "",
+              display_name: overview.owner_name
+            }}
+            size="md"
+          />
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-xl font-semibold text-slate-900">{overview.owner_name}</h2>
@@ -532,7 +601,7 @@ export function SharedPersonView({
               ) : null}
             </div>
             <p className="text-xs text-slate-500">
-              {overview.allowed_permissions.length} of 8 areas shared
+              {overview.allowed_permissions.length} of {Object.keys(ALL_PERM_LABELS).length} areas shared
             </p>
           </div>
         </div>
@@ -876,6 +945,90 @@ export function SharedPersonView({
             </section>
           ) : null}
 
+          {(overview.care_schedule || overview.wearables) ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {overview.care_schedule ? (
+                <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                      <CalendarClock className="h-4 w-4 text-claro-blue" aria-hidden />
+                      Visits &amp; Vaccines
+                    </p>
+                    {overview.care_schedule.due_or_overdue_count > 0 ? (
+                      <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                        {overview.care_schedule.due_or_overdue_count} due
+                      </span>
+                    ) : null}
+                  </div>
+                  {overview.care_schedule.appointments[0] ? (
+                    <div className="mt-2.5 rounded-xl bg-blue-50/60 px-3 py-2 text-xs">
+                      <p className="font-semibold text-slate-900">
+                        {overview.care_schedule.appointments[0].title}
+                      </p>
+                      <p className="mt-0.5 text-slate-600">
+                        {formatLocalDate(overview.care_schedule.appointments[0].appointment_at)}
+                        {overview.care_schedule.appointments[0].doctor_name
+                          ? ` · ${overview.care_schedule.appointments[0].doctor_name}`
+                          : ""}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="mt-2.5 text-xs text-slate-500">No upcoming visits scheduled.</p>
+                  )}
+                  {overview.care_schedule.vaccinations.length > 0 ? (
+                    <p className="mt-2 flex items-center gap-1.5 text-xs text-slate-600">
+                      <Syringe className="h-3.5 w-3.5 text-emerald-600" aria-hidden />
+                      {overview.care_schedule.vaccinations.length} vaccine record(s) tracked
+                    </p>
+                  ) : null}
+                </section>
+              ) : null}
+
+              {overview.wearables ? (
+                <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-sm">
+                  <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                    <Watch className="h-4 w-4 text-claro-mint" aria-hidden />
+                    7-Day Activity &amp; Sleep
+                  </p>
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 text-xs">
+                    <div className="rounded-xl bg-slate-50 px-3 py-2">
+                      <p className="text-[10px] text-slate-500">Avg steps</p>
+                      <p className="text-sm font-bold text-slate-900">
+                        {overview.wearables.weekly_averages?.avg_steps != null
+                          ? overview.wearables.weekly_averages.avg_steps.toLocaleString()
+                          : "—"}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 px-3 py-2">
+                      <p className="text-[10px] text-slate-500">Avg sleep</p>
+                      <p className="text-sm font-bold text-slate-900">
+                        {overview.wearables.weekly_averages?.avg_sleep_hours != null
+                          ? `${overview.wearables.weekly_averages.avg_sleep_hours}h`
+                          : "—"}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 px-3 py-2">
+                      <p className="text-[10px] text-slate-500">Resting HR</p>
+                      <p className="text-sm font-bold text-slate-900">
+                        {overview.wearables.weekly_averages?.avg_resting_heart_rate != null
+                          ? `${overview.wearables.weekly_averages.avg_resting_heart_rate} bpm`
+                          : "—"}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 px-3 py-2">
+                      <p className="text-[10px] text-slate-500">Avg SpO₂</p>
+                      <p className="text-sm font-bold text-slate-900">
+                        {overview.wearables.weekly_averages?.avg_spo2_percent != null
+                          ? `${overview.wearables.weekly_averages.avg_spo2_percent}%`
+                          : "—"}
+                      </p>
+                    </div>
+                  </div>
+                </section>
+              ) : null}
+            </div>
+          ) : null}
+
           {hiddenPerms.length > 0 ? (
             <p className="flex items-center gap-1.5 text-xs text-slate-500">
               <Lock className="h-3.5 w-3.5" aria-hidden />
@@ -905,9 +1058,28 @@ export function SharedPersonView({
                         <p className="text-sm font-semibold text-slate-900">{report.document_title}</p>
                         <p className="text-xs text-slate-500">{report.source_date ? formatLocalDate(report.source_date) : "Current"}</p>
                       </div>
-                      <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1", statusPill(report.health_status))}>
-                        {report.health_score !== null ? `${report.health_score}/100` : report.health_status.replaceAll("_", " ")}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {report.document_id ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewDoc({
+                                id: report.document_id!,
+                                title: report.document_title,
+                                filename: report.original_filename,
+                                contentType: report.content_type
+                              })
+                            }
+                            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            <Eye className="h-3 w-3" aria-hidden />
+                            View original
+                          </button>
+                        ) : null}
+                        <span className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1", statusPill(report.health_status))}>
+                          {report.health_score !== null ? `${report.health_score}/100` : report.health_status.replaceAll("_", " ")}
+                        </span>
+                      </div>
                     </div>
                     {report.overall_summary ? <p className="text-xs leading-5 text-slate-700">{report.overall_summary}</p> : null}
                     {report.biomarkers && report.biomarkers.length > 0 ? (
@@ -1003,9 +1175,28 @@ export function SharedPersonView({
                       <p className="text-sm font-semibold text-slate-900">
                         {m.brand_name} <span className="font-normal text-slate-500">{m.strength}</span>
                       </p>
-                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700">
-                        {[m.dosage, m.frequency].filter(Boolean).join(" · ") || "Active"}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {m.document_id ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewDoc({
+                                id: m.document_id!,
+                                title: `${m.brand_name} Prescription`,
+                                filename: m.original_filename,
+                                contentType: m.content_type
+                              })
+                            }
+                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-[10px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            <Eye className="h-3 w-3" aria-hidden />
+                            View Rx
+                          </button>
+                        ) : null}
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700">
+                          {[m.dosage, m.frequency].filter(Boolean).join(" · ") || "Active"}
+                        </span>
+                      </div>
                     </div>
                     {m.usage_guidance ? <p className="mt-1 text-slate-700">{m.usage_guidance}</p> : null}
                     {m.side_effects?.length ? (
@@ -1157,8 +1348,91 @@ export function SharedPersonView({
               </div>
             </AccordionCard>
           ) : null}
+          {/* 6. Care Schedule & Wearables */}
+          {(overview.care_schedule || overview.wearables) ? (
+            <AccordionCard
+              icon={<CalendarClock className="h-4 w-4 text-claro-blue" aria-hidden />}
+              title="Appointments, Vaccines & Activity"
+              open={openSection === "care"}
+              onToggle={() => setOpenSection(openSection === "care" ? "" : "care")}
+            >
+              <div className="space-y-4 text-xs">
+                {overview.care_schedule?.appointments?.length ? (
+                  <div>
+                    <p className="mb-2 font-semibold text-slate-700">Upcoming appointments</p>
+                    <div className="space-y-1.5">
+                      {overview.care_schedule.appointments.map((a) => (
+                        <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2">
+                          <span className="font-semibold text-slate-900">{a.title}</span>
+                          <span className="text-slate-500">
+                            {formatLocalDate(a.appointment_at)}
+                            {a.doctor_name ? ` · ${a.doctor_name}` : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {overview.care_schedule?.vaccinations?.length ? (
+                  <div>
+                    <p className="mb-2 font-semibold text-slate-700">Vaccinations</p>
+                    <div className="space-y-1.5">
+                      {overview.care_schedule.vaccinations.map((v) => (
+                        <div key={v.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2">
+                          <span className="font-semibold text-slate-900">
+                            {v.vaccine_name}
+                            {v.dose_label ? ` (${v.dose_label})` : ""}
+                          </span>
+                          <span className={cn("rounded-full px-2 py-0.5 text-[10px] font-semibold capitalize ring-1", statusPill(v.status))}>
+                            {v.status}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {overview.wearables?.recent_days?.length ? (
+                  <div>
+                    <p className="mb-2 font-semibold text-slate-700">Recent wearable days</p>
+                    <div className="space-y-1.5">
+                      {overview.wearables.recent_days.slice(0, 5).map((d) => (
+                        <div key={d.recorded_on} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2">
+                          <span className="font-semibold text-slate-900">{formatLocalDate(d.recorded_on)}</span>
+                          <span className="text-slate-600">
+                            {[
+                              d.steps != null ? `${d.steps.toLocaleString()} steps` : null,
+                              d.sleep_hours ? `${d.sleep_hours}h sleep` : null,
+                              d.resting_heart_rate != null ? `${d.resting_heart_rate} bpm` : null,
+                              d.spo2_percent ? `${d.spo2_percent}% SpO₂` : null
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </AccordionCard>
+          ) : null}
         </div>
       ) : null}
+
+      <DocumentPreviewDrawer
+        open={Boolean(previewDoc)}
+        documentId={previewDoc?.id ?? null}
+        title={previewDoc?.title ?? "Document"}
+        filename={previewDoc?.filename}
+        contentType={previewDoc?.contentType}
+        token={token}
+        previewUrlOverride={
+          previewDoc
+            ? `${API_URL}/family-care/shared-with-me/${membershipId}/documents/${previewDoc.id}/preview/`
+            : null
+        }
+        onClose={() => setPreviewDoc(null)}
+      />
     </div>
   );
 }

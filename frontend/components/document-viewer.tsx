@@ -30,6 +30,7 @@ type DocumentViewerProps = {
   filename?: string;
   contentType?: string;
   token: string;
+  previewUrlOverride?: string | null;
   onClose: () => void;
 };
 
@@ -42,6 +43,7 @@ export function DocumentViewer({
   filename,
   contentType,
   token,
+  previewUrlOverride,
   onClose
 }: DocumentViewerProps) {
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
@@ -114,7 +116,8 @@ export function DocumentViewer({
     setShowThumbs(false);
     setFileSize(null);
 
-    fetch(`${API_URL}/documents/${documentId}/preview/`, {
+    const targetUrl = previewUrlOverride || `${API_URL}/documents/${documentId}/preview/`;
+    fetch(targetUrl, {
       headers: token ? { Authorization: `Token ${token}` } : undefined
     })
       .then(async (response) => {
@@ -145,7 +148,7 @@ export function DocumentViewer({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [open, documentId, token, contentType, filename]);
+  }, [open, documentId, token, contentType, filename, previewUrlOverride]);
 
   // Parse PDF with pdfjs-dist (self-hosted worker)
   useEffect(() => {

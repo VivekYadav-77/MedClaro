@@ -18,8 +18,8 @@ import {
   Volume2,
   Zap
 } from "lucide-react";
-import { InlineValidation, SuccessLine } from "@/components/design-system";
 import { LoadingState, UnauthorizedState } from "@/components/app-states";
+import { ToastNotice } from "@/components/toast-provider";
 import { ReadAloudButton } from "@/components/analysis-helpers";
 import { AccessibilityPreference, useAccessibilityPreferences } from "@/lib/accessibility";
 import { apiGet, apiJson } from "@/lib/api";
@@ -332,8 +332,8 @@ export default function AccessibilityPage() {
         </button>
       </header>
 
-      {error ? <InlineValidation>{error}</InlineValidation> : null}
-      {notice ? <SuccessLine>{notice}</SuccessLine> : null}
+      <ToastNotice tone="error" message={error} onDismiss={() => setError("")} />
+      <ToastNotice tone="success" message={notice} onDismiss={() => setNotice("")} />
 
       {/* Live Preview Strip */}
       <section className="flex flex-col gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">

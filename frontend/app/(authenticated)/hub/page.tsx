@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { ReadAloudButton, formatLocalDate } from "@/components/analysis-helpers";
 import { LoadingState, UnauthorizedState } from "@/components/app-states";
+import { ToastNotice } from "@/components/toast-provider";
 import { apiGet, apiJson } from "@/lib/api";
 import { getUserFirstName, useSession } from "@/lib/session";
 import { cn } from "@/lib/ui";
@@ -324,11 +325,7 @@ export default function HubPage() {
         </div>
       </div>
 
-      {errorMsg ? (
-        <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-900">
-          {errorMsg}
-        </div>
-      ) : null}
+      <ToastNotice tone="error" message={errorMsg} onDismiss={() => setErrorMsg("")} />
 
       {/* Compact Tabs */}
       <nav className="mt-4 flex items-center justify-between border-b border-slate-200" aria-label="Hub views">

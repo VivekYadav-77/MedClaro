@@ -27,6 +27,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { ReadAloudButton, formatLocalDate } from "@/components/analysis-helpers";
 import { EmptyState, LoadingState, UnauthorizedState } from "@/components/app-states";
+import { ToastNotice } from "@/components/toast-provider";
 import { apiGet, apiJson } from "@/lib/api";
 import { futureApi, type WearableStrategy } from "@/lib/future-api";
 import { useSession } from "@/lib/session";
@@ -443,19 +444,9 @@ export default function DailyHealthPage() {
         </div>
       </div>
 
-      {/* Feedback messages */}
-      {errorMsg ? (
-        <div className="mt-5 flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
-          <AlertCircle className="h-4 w-4 shrink-0 text-claro-rose" aria-hidden />
-          {errorMsg}
-        </div>
-      ) : null}
-      {successMsg ? (
-        <div className="mt-5 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-claro-mint" aria-hidden />
-          {successMsg}
-        </div>
-      ) : null}
+      {/* Floating Feedback Notifications */}
+      <ToastNotice tone="error" message={errorMsg} onDismiss={() => setErrorMsg("")} />
+      <ToastNotice tone="success" message={successMsg} onDismiss={() => setSuccessMsg("")} />
 
       {/* Weekly Progress Summary (What Improved vs. Dropped) */}
       {weeklyProgress && weeklyProgress.logged_days_this_week > 0 ? (

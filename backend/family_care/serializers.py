@@ -250,6 +250,9 @@ class EmergencyProfileShareSerializer(serializers.ModelSerializer):
             "token",
             "qr_payload",
             "profile_payload",
+            "keep_synced",
+            "access_count",
+            "last_refreshed_at",
             "is_active",
             "is_expired",
             "expires_at",
@@ -262,3 +265,9 @@ class EmergencyProfileShareSerializer(serializers.ModelSerializer):
 class EmergencyShareCreateSerializer(serializers.Serializer):
     expires_in_hours = serializers.IntegerField(min_value=1, max_value=168, default=72)
     label = serializers.CharField(max_length=180, required=False, allow_blank=True, default="Emergency profile")
+    keep_synced = serializers.BooleanField(required=False, default=True)
+
+
+class EmergencyShareUpdateSerializer(serializers.Serializer):
+    label = serializers.CharField(max_length=180, required=False, allow_blank=True)
+    keep_synced = serializers.BooleanField(required=False)
