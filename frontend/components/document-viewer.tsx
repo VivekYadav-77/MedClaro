@@ -153,16 +153,18 @@ export function DocumentViewer({
 
     let cancelled = false;
     let loadedDoc: PDFDocumentProxy | null = null;
+    let loadingTask: { promise: Promise<PDFDocumentProxy>; destroy: () => Promise<void> } | null = null;
     setRenderingPdf(true);
     setPdfError("");
 
     import("pdfjs-dist")
       .then(async (pdfjs) => {
+        if (cancelled) return;
         pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-        const loadingTask = pdfjs.getDocument({ data: pdfBytes.slice(0) });
+        loadingTask = pdfjs.getDocument({ data: pdfBytes.slice(0) });
         const doc = await loadingTask.promise;
         if (cancelled) {
-          void doc.destroy();
+          void doc.destroy().catch(() => {});
           return;
         }
         loadedDoc = doc;
@@ -182,8 +184,16 @@ export function DocumentViewer({
 
     return () => {
       cancelled = true;
-      if (loadedDoc) {
-        void loadedDoc.destroy();
+      const docToDestroy = loadedDoc;
+      loadedDoc = null;
+      if (docToDestroy) {
+        setPdfDoc((curr) => (curr === docToDestroy ? null : curr));
+        // Defer destroy so any in-flight child effect sees cancellation before transport teardown.
+        window.setTimeout(() => {
+          void docToDestroy.destroy().catch(() => {});
+        }, 0);
+      } else if (loadingTask) {
+        void loadingTask.destroy().catch(() => {});
       }
     };
   }, [open, pdfBytes]);
@@ -719,6 +729,11 @@ export function DocumentViewer({
   );
 }
 
+function isPdfDocDestroyed(doc: PDFDocumentProxy | null): boolean {
+  if (!doc) return true;
+  return Boolean((doc as unknown as { destroyed?: boolean }).destroyed);
+}
+
 function PdfPageCanvas({
   pdfDoc,
   pageNumber,
@@ -743,10 +758,12 @@ function PdfPageCanvas({
     let cancelled = false;
     setRendering(true);
 
-    pdfDoc
-      .getPage(pageNumber)
-      .then((page) => {
-        if (cancelled) return;
+    async function renderPage() {
+      if (isPdfDocDestroyed(pdfDoc)) return;
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled || isPdfDocDestroyed(pdfDoc)) return;
+
         const baseViewport = page.getViewport({ scale: 1, rotation });
         const maxFitWidth = Math.min(containerWidth, 920);
         const scale =
@@ -781,15 +798,15 @@ function PdfPageCanvas({
 
         const task = page.render({ canvasContext: ctx, viewport });
         renderTaskRef.current = task;
-        return task.promise;
-      })
-      .then(() => {
+        await task.promise;
+      } catch {
+        // Ignore cancelled/destroyed PDF transport exceptions on rapid zoom, rotate, or Strict Mode remount.
+      } finally {
         if (!cancelled) setRendering(false);
-      })
-      .catch(() => {
-        // Ignore cancelled render task exceptions on rapid zoom/rotate.
-        if (!cancelled) setRendering(false);
-      });
+      }
+    }
+
+    void renderPage();
 
     return () => {
       cancelled = true;
@@ -837,10 +854,11 @@ function PdfThumbnail({
     let cancelled = false;
     let task: RenderTask | null = null;
 
-    pdfDoc
-      .getPage(pageNumber)
-      .then((page) => {
-        if (cancelled) return;
+    async function renderThumb() {
+      if (isPdfDocDestroyed(pdfDoc)) return;
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled || isPdfDocDestroyed(pdfDoc)) return;
         const base = page.getViewport({ scale: 1, rotation });
         const scale = 112 / base.width;
         const viewport = page.getViewport({ scale, rotation });
@@ -855,11 +873,13 @@ function PdfThumbnail({
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
         task = page.render({ canvasContext: ctx, viewport });
-        return task.promise;
-      })
-      .catch(() => {
-        // Ignore cancelled thumbnail render.
-      });
+        await task.promise;
+      } catch {
+        // Ignore cancelled/destroyed thumbnail render.
+      }
+    }
+
+    void renderThumb();
 
     return () => {
       cancelled = true;
