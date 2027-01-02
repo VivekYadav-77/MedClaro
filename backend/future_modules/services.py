@@ -789,12 +789,33 @@ def create_second_opinion(owner, data: dict) -> SecondOpinionRequest:
 
 
 def ensure_health_education_content() -> list[HealthEducationContent]:
-    records = []
+    records: list[HealthEducationContent] = []
     for item in EDUCATION_BLUEPRINT:
-        record, _created = HealthEducationContent.objects.update_or_create(
-            title=item["title"],
-            defaults=item,
+        existing = list(
+            HealthEducationContent.objects.filter(title=item["title"]).order_by("id")
         )
+        if existing:
+            record = existing[0]
+            if len(existing) > 1:
+                for dup in existing[1:]:
+                    for st in UserEducationState.objects.filter(content=dup):
+                        if not UserEducationState.objects.filter(
+                            owner=st.owner, content=record
+                        ).exists():
+                            st.content = record
+                            st.save(update_fields=["content"])
+                        else:
+                            st.delete()
+                    dup.delete()
+            changed = False
+            for field, value in item.items():
+                if getattr(record, field) != value:
+                    setattr(record, field, value)
+                    changed = True
+            if changed:
+                record.save()
+        else:
+            record = HealthEducationContent.objects.create(**item)
         records.append(record)
     return records
 

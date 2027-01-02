@@ -310,3 +310,21 @@ class FutureModulesApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data), 4)
         self.assertTrue(all(item["consent_required"] for item in response.data))
+
+    def test_ensure_education_deduplicates_duplicate_titles(self):
+        from .models import HealthEducationContent
+        from .services import EDUCATION_BLUEPRINT, ensure_health_education_content
+
+        sample = EDUCATION_BLUEPRINT[0]
+        HealthEducationContent.objects.create(**sample)
+        HealthEducationContent.objects.create(**sample)
+
+        records = ensure_health_education_content()
+        self.assertEqual(len(records), len(EDUCATION_BLUEPRINT))
+        self.assertEqual(
+            HealthEducationContent.objects.filter(title=sample["title"]).count(),
+            1,
+        )
+        prev = self.client.get("/api/v1/future-modules/preventive-overview/")
+        self.assertEqual(prev.status_code, 200)
+        self.assertIn("recommended_education", prev.data)
